@@ -60,7 +60,13 @@ ignore = ["E501"]
 python_version = "3.12"
 strict = true
 warn_unused_configs = true
-exclude = ["^app\\.py$", "^src/", "^scripts/"]
+plugins = ["pydantic.mypy"]
+exclude = ["^app\\.py$", "^src/(?:chunk|evaluate|index|rag|retrieve)\\.py$", "^scripts/"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
