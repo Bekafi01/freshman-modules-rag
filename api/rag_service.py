@@ -1,5 +1,4 @@
 import asyncio
-import re
 import time
 from collections.abc import Sequence
 from typing import Any, Protocol
@@ -13,6 +12,11 @@ from pydantic import ValidationError
 
 from api.config import Settings
 from api.schemas import CitedAnswer, QueryResponse
+from src.rag_context import (
+    DEFAULT_MAX_CONTEXT_TOKENS,
+    expand_neighbor_chunks,
+    format_context_docs,
+)
 
 SYSTEM_PROMPT = (
     "You are an academic tutor for Ethiopian university freshman students. "
@@ -29,7 +33,7 @@ class RetrieverProtocol(Protocol):
 
 
 class ChromaNeighborRetriever:
-    """Thread-offloaded ChromaDB retriever with deterministic forward neighbor expansion."""
+    """Thread-offloaded ChromaDB retriever with metadata-driven bidirectional neighbor expansion."""
 
     def __init__(self, settings: Settings) -> None:
         embeddings = GoogleGenerativeAIEmbeddings(
@@ -43,17 +47,18 @@ class ChromaNeighborRetriever:
         )
         all_ids = self._vectorstore.get(include=[]).get("ids") or []
         self._total_chunks = len(all_ids)
-        self._chunk_map: dict[tuple[str, int], str] = {}
-        for doc_id in all_ids:
-            match = re.match(r"([a-z_]+)_p\d+_\d+_c(\d+)", doc_id)
-            if match:
-                self._chunk_map[(match.group(1), int(match.group(2)))] = doc_id
 
     def count(self) -> int:
         return self._total_chunks
 
     def _sync_retrieve(
-        self, query: str, module: str | None, top_k: int, forward_steps: int = 2
+        self,
+        query: str,
+        module: str | None,
+        top_k: int,
+        forward_steps: int = 1,
+        backward_steps: int = 1,
+        max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
     ) -> list[Document]:
         search_kwargs: dict[str, Any] = {"k": top_k}
         if module:
@@ -69,45 +74,20 @@ class ChromaNeighborRetriever:
         if not raw_docs:
             return []
 
-        expanded_ids: list[str] = []
-        seen: set[str] = set()
-        for doc in raw_docs:
-            if doc.id and doc.id not in seen:
-                expanded_ids.append(doc.id)
-                seen.add(doc.id)
-            if doc.id:
-                match = re.match(r"([a-z_]+)_p\d+_\d+_c(\d+)", doc.id)
-                if match:
-                    mod, idx = match.group(1), int(match.group(2))
-                    for step in range(1, forward_steps + 1):
-                        next_id = self._chunk_map.get((mod, idx + step))
-                        if next_id and next_id not in seen:
-                            expanded_ids.append(next_id)
-                            seen.add(next_id)
-
-        if not expanded_ids:
-            return raw_docs
-
-        fetched = self._vectorstore.get(ids=expanded_ids, include=["documents", "metadatas"])
-        ids = fetched.get("ids") or []
-        texts = fetched.get("documents") or []
-        metas = fetched.get("metadatas") or []
-        return [
-            Document(page_content=text, metadata=dict(meta), id=doc_id)
-            for doc_id, text, meta in zip(ids, texts, metas, strict=False)
-        ]
+        return expand_neighbor_chunks(
+            raw_docs,
+            self._vectorstore,
+            forward_steps=forward_steps,
+            backward_steps=backward_steps,
+            max_context_tokens=max_context_tokens,
+        )
 
     async def retrieve(self, query: str, module: str | None, top_k: int) -> list[Document]:
         return await asyncio.to_thread(self._sync_retrieve, query, module, top_k)
 
 
 def format_docs(docs: Sequence[Document]) -> str:
-    blocks = [
-        f"[{doc.metadata.get('module', 'Module')} | Page {doc.metadata.get('page_number', 'Unknown')}]\n"
-        f"{doc.page_content}"
-        for doc in docs
-    ]
-    return "\n\n---\n\n".join(blocks)
+    return format_context_docs(docs)
 
 
 class RAGService:
