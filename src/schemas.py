@@ -1,16 +1,38 @@
+import hashlib
 import os
 import re
 import tempfile
 from pathlib import Path
 from typing import Literal
 
+from langchain_core.documents import Document
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SourceMode = Literal["native", "remediated"]
+BlockType = Literal["prose", "table", "math", "code", "list", "mixed"]
+ChunkSourceMode = Literal["native", "remediated", "mixed"]
+
+CHUNKER_VERSION = "2.0.0"
 
 DEFAULT_PROCESSED_DIR = Path("data/processed")
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_MODULE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def compute_text_sha256(text: str) -> str:
+    """Return the lowercase SHA-256 hex digest of UTF-8 text."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def derive_chunk_id(
+    doc_id: str,
+    chunker_version: str,
+    chunk_index: int,
+    chunk_hash: str,
+) -> str:
+    """Derive a deterministic 24-hex-character chunk ID."""
+    payload = f"{doc_id}:{chunker_version}:{chunk_index}:{chunk_hash}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:24]
 
 
 class PageQualityFlags(BaseModel):
@@ -196,3 +218,139 @@ def load_all_cleaned_documents(
         load_cleaned_document(snapshot_path)
         for snapshot_path in sorted(processed_dir.glob("*.json"))
     ]
+
+
+class ChunkRecord(BaseModel):
+    """Hybrid-ready, token-bounded chunk record with dual text views and neighbor links."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    chunk_id: str = Field(min_length=1, description="Deterministic 24-char SHA-256 chunk ID.")
+    doc_id: str = Field(min_length=1, description="Normalized module identifier.")
+    file_name: str = Field(min_length=1, description="Original PDF filename.")
+    doc_hash: str = Field(description="Lowercase SHA-256 hex digest of source PDF.")
+    parser_version: str = Field(min_length=1, description="Stage 1 parser version.")
+    chunker_version: str = Field(default=CHUNKER_VERSION, min_length=1)
+    chunk_hash: str = Field(description="Lowercase SHA-256 hex digest of search_text.")
+
+    content: str = Field(min_length=1, description="Clean body text for prompt stitching & UI.")
+    search_text: str = Field(min_length=1, description="Context-enriched text for dense & BM25 indexing.")
+
+    chunk_index: int = Field(ge=0, description="0-based contiguous chunk index within doc_id.")
+    prev_chunk_id: str | None = Field(default=None)
+    next_chunk_id: str | None = Field(default=None)
+
+    section_path: list[str] = Field(default_factory=list)
+    block_type: BlockType
+    token_count: int = Field(ge=1, description="Token count of search_text (cl100k_base).")
+    content_token_count: int = Field(ge=1, description="Token count of content (cl100k_base).")
+
+    page_number: int = Field(ge=1, description="Compatibility alias equal to page_start.")
+    page_start: int = Field(ge=1)
+    page_end: int = Field(ge=1)
+    printed_page_start: str | None = Field(default=None)
+    printed_page_end: str | None = Field(default=None)
+    source_mode: ChunkSourceMode
+
+    @field_validator(
+        "chunk_id",
+        "doc_id",
+        "file_name",
+        "parser_version",
+        "chunker_version",
+        "content",
+        "search_text",
+    )
+    @classmethod
+    def _require_non_blank_chunk_text(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Field must not be blank.")
+        return value
+
+    @field_validator("doc_hash", "chunk_hash")
+    @classmethod
+    def _validate_chunk_sha256(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if not _SHA256_HEX_RE.fullmatch(normalized):
+            raise ValueError("Hash must be a valid 64-character SHA-256 hexadecimal digest.")
+        return normalized
+
+    @field_validator("printed_page_start", "printed_page_end", mode="before")
+    @classmethod
+    def _normalize_optional_printed_page(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if isinstance(value, int) and not isinstance(value, bool):
+            return str(value)
+        if isinstance(value, str):
+            stripped = value.strip()
+            return stripped or None
+        raise ValueError("printed_page must be a string, integer, or None.")
+
+    @field_validator("section_path")
+    @classmethod
+    def _clean_chunk_section_path(cls, value: list[str]) -> list[str]:
+        return [item.strip() for item in value if item.strip()]
+
+    @model_validator(mode="after")
+    def _validate_page_bounds(self) -> "ChunkRecord":
+        if self.page_end < self.page_start:
+            raise ValueError("page_end must be >= page_start.")
+        if self.page_number != self.page_start:
+            raise ValueError("page_number must equal page_start.")
+        return self
+
+    def to_langchain_document(self) -> Document:
+        """Convert to a LangChain Document with Chroma-safe scalar metadata."""
+        metadata: dict[str, str | int | float | bool] = {
+            "chunk_id": self.chunk_id,
+            "doc_id": self.doc_id,
+            "module": self.doc_id,
+            "file_name": self.file_name,
+            "doc_hash": self.doc_hash,
+            "parser_version": self.parser_version,
+            "chunker_version": self.chunker_version,
+            "chunk_hash": self.chunk_hash,
+            "chunk_index": self.chunk_index,
+            "section_path": " > ".join(self.section_path),
+            "block_type": self.block_type,
+            "token_count": self.token_count,
+            "content_token_count": self.content_token_count,
+            "page": self.page_start - 1,
+            "page_number": self.page_number,
+            "page_start": self.page_start,
+            "page_end": self.page_end,
+            "source_mode": self.source_mode,
+            "display_content": self.content,
+        }
+        if self.prev_chunk_id is not None:
+            metadata["prev_chunk_id"] = self.prev_chunk_id
+        if self.next_chunk_id is not None:
+            metadata["next_chunk_id"] = self.next_chunk_id
+        if self.printed_page_start is not None:
+            metadata["printed_page_start"] = self.printed_page_start
+        if self.printed_page_end is not None:
+            metadata["printed_page_end"] = self.printed_page_end
+
+        return Document(
+            page_content=self.search_text,
+            metadata=metadata,
+            id=self.chunk_id,
+        )
+
+
+class ChunkingStats(BaseModel):
+    """Aggregate telemetry produced by chunking one or more CleanedDocuments."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    docs_in: int = Field(ge=0)
+    chunks_out: int = Field(ge=0)
+    skipped_pages: int = Field(ge=0)
+    orphan_merges: int = Field(ge=0)
+    tables_atomic: int = Field(ge=0)
+    tables_split: int = Field(ge=0)
+    min_tokens: int = Field(ge=0)
+    p50_tokens: int = Field(ge=0)
+    p95_tokens: int = Field(ge=0)
+    max_tokens: int = Field(ge=0)
