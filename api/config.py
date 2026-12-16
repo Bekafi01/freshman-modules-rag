@@ -1,6 +1,5 @@
 import os
 from functools import lru_cache
-from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import load_dotenv
@@ -25,9 +24,6 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.5-flash-lite"
     gemini_embedding_model: str = "models/gemini-embedding-001"
 
-    chroma_persist_dir: Path = Path("./chroma_db")
-    chroma_collection_name: str = "freshman_modules"
-
     database_url: SecretStr | None = None
     direct_database_url: SecretStr | None = None
     embedding_dimensionality: int = Field(default=1536, ge=128, le=2000)
@@ -36,6 +32,28 @@ class Settings(BaseSettings):
     pg_pool_min_size: int = Field(default=0, ge=0)
     pg_pool_max_size: int = Field(default=10, ge=1)
     pg_connect_timeout: float = Field(default=10.0, gt=0.0)
+
+    # Stage 4: Retrieval, RRF, Reranking & Context Assembly
+    retrieval_candidate_k: int = Field(default=20, ge=5, le=100)
+    rrf_k: int = Field(default=60, ge=1, le=500)
+    rrf_dense_weight: float = Field(default=1.0, ge=0.0, le=5.0)
+    rrf_lexical_weight: float = Field(default=1.0, ge=0.0, le=5.0)
+    rrf_relaxed_lexical_weight: float = Field(default=0.65, ge=0.0, le=5.0)
+    min_strict_lexical_hits: int = Field(default=3, ge=1, le=20)
+    reranker_enabled: bool = False
+    reranker_provider: Literal["none", "jina", "cohere"] = "none"
+    reranker_model: str = "jina-reranker-v2-base-multilingual"
+    reranker_api_key: SecretStr | None = None
+    reranker_timeout_seconds: float = Field(default=0.5, gt=0.0, le=10.0)
+    reranker_min_score: float = Field(default=0.25, ge=0.0, le=1.0)
+    reranker_skip_confident: bool = True
+    dense_min_score: float = Field(default=0.45, ge=0.0, le=1.0)
+    max_context_tokens: int = Field(default=6000, ge=256)
+    neighbor_backward_steps: int = Field(default=1, ge=0, le=5)
+    neighbor_forward_steps: int = Field(default=1, ge=0, le=5)
+    near_dup_jaccard_threshold: float = Field(default=0.85, ge=0.5, le=1.0)
+    max_chunks_per_doc_unfiltered: int = Field(default=4, ge=1, le=20)
+    query_enhancement_mode: Literal["none", "gated_multi_query"] = "none"
 
     llm_timeout_seconds: float = Field(default=15.0, gt=0.0)
     max_concurrent_llm_calls: int = Field(default=10, ge=1)

@@ -11,7 +11,6 @@ dependencies = [
     "fastapi>=0.165.0",
     "google-genai>=1.0.0",
     "httpx>=0.28.1",
-    "langchain-chroma>=1.1.0",
     "langchain-community>=0.4.2",
     "langchain-google-genai>=4.4.3",
     "langchain-text-splitters>=1.1.3",
