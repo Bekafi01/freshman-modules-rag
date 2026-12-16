@@ -3,13 +3,25 @@ from contextlib import asynccontextmanager
 from typing import Annotated, cast
 
 import httpx
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 
 from api.config import Settings, get_settings
-from api.rag_service import PostgresRetriever, RAGService, RetrieverProtocol
-from api.schemas import HealthResponse, QueryRequest, QueryResponse
+from api.rag_service import (
+    PostgresRetriever,
+    RAGService,
+    RetrieverProtocol,
+    TelemetryRetrieverProtocol,
+)
+from api.schemas import (
+    HealthResponse,
+    QueryRequest,
+    QueryResponse,
+    RetrieveRequest,
+    RetrieveResponse,
+)
 from src.embeddings import GeminiEmbeddingClient
 from src.pg_store import create_async_pool
+from src.reranker import build_reranker
 
 
 @asynccontextmanager
@@ -18,7 +30,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     http_client = httpx.AsyncClient()
     pool = create_async_pool(settings=settings)
     embedder = GeminiEmbeddingClient(settings=settings)
-    retriever = PostgresRetriever(pool=pool, embedder=embedder, settings=settings)
+    reranker = build_reranker(settings=settings, http_client=http_client)
+    retriever = PostgresRetriever(
+        pool=pool,
+        embedder=embedder,
+        settings=settings,
+        reranker=reranker,
+    )
 
     await pool.open(wait=True)
     try:
@@ -65,6 +83,24 @@ async def health(
     )
 
 
+@app.post("/retrieve", response_model=RetrieveResponse)
+async def retrieve_textbooks(
+    payload: RetrieveRequest,
+    retriever: Annotated[RetrieverProtocol, Depends(get_retriever)],
+) -> RetrieveResponse:
+    if not isinstance(retriever, TelemetryRetrieverProtocol):
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail="Configured retriever does not support telemetry retrieval responses.",
+        )
+    return await retriever.retrieve_with_telemetry(
+        query=payload.question,
+        module=payload.module,
+        block_type=payload.block_type,
+        top_k=payload.top_k,
+    )
+
+
 @app.post("/query", response_model=QueryResponse)
 async def query_textbooks(
     payload: QueryRequest,
@@ -74,4 +110,5 @@ async def query_textbooks(
         question=payload.question,
         module=payload.module,
         top_k=payload.top_k,
+        block_type=payload.block_type,
     )
