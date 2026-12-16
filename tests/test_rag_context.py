@@ -6,7 +6,10 @@ from langchain_core.documents import Document
 from src.rag_context import (
     expand_neighbor_chunks,
     expand_neighbor_chunks_async,
+    format_assembled_blocks,
     format_context_docs,
+    merge_contiguous_docs,
+    prune_near_duplicates,
 )
 
 
@@ -166,3 +169,105 @@ async def test_async_neighbor_expansion_mirrors_sync_behavior() -> None:
     multi = await expand_neighbor_chunks_async([c2], store, forward_steps=2, backward_steps=2)
     assert [doc.id for doc in multi] == ["c0", "c1", "c2"]
     assert store.get_calls == [["c1"], ["c0"]]
+
+
+def test_prune_near_duplicates_preserves_neighbors_and_caps_per_doc() -> None:
+    repeated_text = (
+        "Newton second law states that net external force equals mass multiplied by acceleration in SI units."
+    )
+    c0 = _make_linked_doc("c0", 0, display_content=repeated_text, next_chunk_id="c1")
+    # Adjacent neighbor c1 has nearly identical phrasing -> MUST NOT be pruned
+    c1 = _make_linked_doc(
+        "c1",
+        1,
+        display_content=repeated_text + " Extra sentence.",
+        prev_chunk_id="c0",
+    )
+    # Non-adjacent duplicate chunk c5 in same doc -> MUST be pruned by Jaccard
+    c5 = _make_linked_doc("c5", 5, display_content=repeated_text)
+    # Distinct chunk c6 and c7 to test max_per_doc=2
+    c6 = _make_linked_doc("c6", 6, display_content="Thermodynamics deals with heat and work cycles.")
+    other = _make_linked_doc("h0", 0, module="history", display_content="Axumite civilization trade routes.")
+
+    pruned_unfiltered = prune_near_duplicates(
+        [c0, c1, c5, c6, other],
+        jaccard_threshold=0.80,
+        max_per_doc=2,
+    )
+    assert [d.id for d in pruned_unfiltered] == ["c0", "c1", "h0"]
+
+    pruned_no_cap = prune_near_duplicates(
+        [c0, c1, c5, c6],
+        jaccard_threshold=0.80,
+        max_per_doc=None,
+    )
+    assert [d.id for d in pruned_no_cap] == ["c0", "c1", "c6"]
+
+
+def test_merge_contiguous_docs_and_format_assembled_blocks() -> None:
+    d0 = _make_linked_doc(
+        "p0",
+        0,
+        module="physics",
+        section="Chapter 2 > 2.1 Force",
+        page_start=12,
+        page_end=12,
+        display_content="First paragraph.",
+        next_chunk_id="p1",
+    )
+    d0.metadata["is_expanded"] = True
+    d0.metadata["printed_page_start"] = "12"
+    d0.metadata["printed_page_end"] = "12"
+    d0.metadata["block_type"] = "prose"
+
+    d1 = _make_linked_doc(
+        "p1",
+        1,
+        module="physics",
+        section="Chapter 2 > 2.2 Mass",
+        page_start=12,
+        page_end=13,
+        display_content="Second paragraph.",
+        prev_chunk_id="p0",
+    )
+    d1.metadata["dense_score"] = 0.89
+    d1.metadata["dense_rank"] = 1
+    d1.metadata["rrf_score"] = 0.032
+    d1.metadata["printed_page_start"] = "12"
+    d1.metadata["printed_page_end"] = "13"
+    d1.metadata["block_type"] = "prose"
+
+    # Non-adjacent chunk stays separate
+    d4 = _make_linked_doc(
+        "p4",
+        4,
+        module="physics",
+        section="Chapter 2 > 2.4 Friction",
+        page_start=15,
+        page_end=15,
+        display_content="Friction opposes motion.",
+    )
+    d4.metadata["block_type"] = "prose"
+
+    blocks = merge_contiguous_docs([d0, d1, d4])
+    assert len(blocks) == 2
+
+    merged = blocks[0]
+    assert merged.chunk_id == "p0"
+    assert merged.merged_chunk_ids == ["p0", "p1"]
+    assert merged.page_start == 12
+    assert merged.page_end == 13
+    assert merged.printed_page_start == "12"
+    assert merged.printed_page_end == "13"
+    assert merged.section_path == "Chapter 2 > 2.1 Force; Chapter 2 > 2.2 Mass"
+    assert merged.content == "First paragraph.\n\nSecond paragraph."
+    assert merged.is_expanded is True
+    assert merged.dense_score == 0.89
+    assert merged.dense_rank == 1
+    assert merged.rrf_score == 0.032
+
+    rendered = format_assembled_blocks(blocks)
+    assert "[physics | Chapter 2 > 2.1 Force; Chapter 2 > 2.2 Mass | Pages 12-13]" in rendered
+    assert "First paragraph.\n\nSecond paragraph." in rendered
+    assert "---" in rendered
+    assert "[physics | Chapter 2 > 2.4 Friction | Page 15]\nFriction opposes motion." in rendered
