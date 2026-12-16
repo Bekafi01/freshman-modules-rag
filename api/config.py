@@ -28,6 +28,15 @@ class Settings(BaseSettings):
     chroma_persist_dir: Path = Path("./chroma_db")
     chroma_collection_name: str = "freshman_modules"
 
+    database_url: SecretStr | None = None
+    direct_database_url: SecretStr | None = None
+    embedding_dimensionality: int = Field(default=1536, ge=128, le=2000)
+    embedding_batch_size: int = Field(default=64, ge=1, le=100)
+    embedding_max_batch_tokens: int = Field(default=20000, ge=1000)
+    pg_pool_min_size: int = Field(default=0, ge=0)
+    pg_pool_max_size: int = Field(default=10, ge=1)
+    pg_connect_timeout: float = Field(default=10.0, gt=0.0)
+
     llm_timeout_seconds: float = Field(default=15.0, gt=0.0)
     max_concurrent_llm_calls: int = Field(default=10, ge=1)
 
@@ -46,6 +55,12 @@ class Settings(BaseSettings):
         if not value.get_secret_value().strip():
             raise ValueError("GEMINI_API_KEY must not be blank.")
         return value
+
+    @model_validator(mode="after")
+    def _validate_pool_bounds(self) -> "Settings":
+        if self.pg_pool_max_size < self.pg_pool_min_size:
+            raise ValueError("pg_pool_max_size must be >= pg_pool_min_size.")
+        return self
 
 
 @lru_cache
@@ -68,3 +83,39 @@ def resolve_gemini_api_key(
         if env_key:
             return env_key
     return get_settings().gemini_api_key.get_secret_value()
+
+
+def resolve_database_url(
+    database_url: str | None = None,
+    settings: Settings | None = None,
+    *,
+    direct: bool = False,
+) -> str:
+    """Resolve Postgres connection URL from explicit arg, Settings, or environment."""
+    if database_url is not None and database_url.strip():
+        return database_url.strip()
+
+    if settings is not None:
+        secret = (
+            (settings.direct_database_url or settings.database_url)
+            if direct
+            else settings.database_url
+        )
+        if secret is not None and secret.get_secret_value().strip():
+            return secret.get_secret_value().strip()
+        target_name = "DIRECT_DATABASE_URL or DATABASE_URL" if direct else "DATABASE_URL"
+        raise ValueError(f"{target_name} is required in Settings when connecting to Postgres.")
+
+    load_dotenv()
+    env_vars = ("DIRECT_DATABASE_URL", "DATABASE_URL") if direct else ("DATABASE_URL",)
+    for env_var in env_vars:
+        env_val = os.getenv(env_var, "").strip()
+        if env_val:
+            return env_val
+
+    loaded = get_settings()
+    secret = (loaded.direct_database_url or loaded.database_url) if direct else loaded.database_url
+    if secret is not None and secret.get_secret_value().strip():
+        return secret.get_secret_value().strip()
+    target_name = "DIRECT_DATABASE_URL or DATABASE_URL" if direct else "DATABASE_URL"
+    raise ValueError(f"{target_name} must be configured to connect to Postgres.")
