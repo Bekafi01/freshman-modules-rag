@@ -1,20 +1,22 @@
 import asyncio
 import time
 from collections.abc import Sequence
+from contextlib import AbstractAsyncContextManager
 from typing import Any, Protocol
 
 import httpx
 from fastapi import HTTPException, status
-from langchain_chroma import Chroma
 from langchain_core.documents import Document
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from pgvector import Vector
 from pydantic import ValidationError
 
 from api.config import Settings
 from api.schemas import CitedAnswer, QueryResponse
+from src.embeddings import EmbeddingClient
+from src.pg_store import check_embedding_compatibility
 from src.rag_context import (
     DEFAULT_MAX_CONTEXT_TOKENS,
-    expand_neighbor_chunks,
+    expand_neighbor_chunks_async,
     format_context_docs,
 )
 
@@ -26,67 +28,211 @@ SYSTEM_PROMPT = (
     '"I cannot find this information in the provided textbook." and set confidence to "low".'
 )
 
+_SELECT_CHUNK_COLUMNS = """
+SELECT
+    chunk_id,
+    doc_id,
+    chunk_index,
+    prev_chunk_id,
+    next_chunk_id,
+    search_text,
+    content,
+    section_path,
+    block_type,
+    page_start,
+    page_end,
+    printed_page_start,
+    printed_page_end
+FROM chunks
+"""
+
+
+class AsyncCursorProtocol(Protocol):
+    async def fetchall(self) -> list[Any]: ...
+    async def fetchone(self) -> Any: ...
+
+
+class AsyncConnectionProtocol(Protocol):
+    async def execute(
+        self,
+        query: Any,
+        params: Sequence[Any] | None = None,
+    ) -> AsyncCursorProtocol: ...
+
+
+class AsyncPoolProtocol(Protocol):
+    def connection(self) -> AbstractAsyncContextManager[AsyncConnectionProtocol]: ...
+
 
 class RetrieverProtocol(Protocol):
     async def retrieve(self, query: str, module: str | None, top_k: int) -> list[Document]: ...
-    def count(self) -> int: ...
+    async def count(self) -> int: ...
 
 
-class ChromaNeighborRetriever:
-    """Thread-offloaded ChromaDB retriever with metadata-driven bidirectional neighbor expansion."""
+def normalize_module_filter(module: str | None) -> str | None:
+    """Normalize display module names (e.g. 'Emerging Technologies') to `doc_id` keys."""
+    if module is None:
+        return None
+    cleaned = module.strip()
+    if not cleaned:
+        return None
+    return cleaned.lower().replace(" ", "_")
 
-    def __init__(self, settings: Settings) -> None:
-        embeddings = GoogleGenerativeAIEmbeddings(
-            model=settings.gemini_embedding_model,
-            google_api_key=settings.gemini_api_key,
-        )
-        self._vectorstore = Chroma(
-            collection_name=settings.chroma_collection_name,
-            embedding_function=embeddings,
-            persist_directory=str(settings.chroma_persist_dir),
-        )
-        all_ids = self._vectorstore.get(include=[]).get("ids") or []
-        self._total_chunks = len(all_ids)
 
-    def count(self) -> int:
-        return self._total_chunks
+def _row_to_document(row: Sequence[Any]) -> Document:
+    (
+        chunk_id,
+        doc_id,
+        chunk_index,
+        prev_chunk_id,
+        next_chunk_id,
+        search_text,
+        content,
+        section_path,
+        block_type,
+        page_start,
+        page_end,
+        printed_page_start,
+        printed_page_end,
+    ) = row
 
-    def _sync_retrieve(
+    if isinstance(section_path, (list, tuple)):
+        section_str = " > ".join(str(part) for part in section_path if str(part).strip())
+    else:
+        section_str = str(section_path or "").strip()
+
+    page_start_int = int(page_start)
+    page_end_int = int(page_end)
+    metadata: dict[str, Any] = {
+        "chunk_id": str(chunk_id),
+        "doc_id": str(doc_id),
+        "module": str(doc_id),
+        "chunk_index": int(chunk_index),
+        "prev_chunk_id": str(prev_chunk_id) if prev_chunk_id is not None else None,
+        "next_chunk_id": str(next_chunk_id) if next_chunk_id is not None else None,
+        "section_path": section_str,
+        "block_type": str(block_type),
+        "page_start": page_start_int,
+        "page_end": page_end_int,
+        "page_number": page_start_int,
+        "printed_page_start": (
+            str(printed_page_start) if printed_page_start is not None else None
+        ),
+        "printed_page_end": (
+            str(printed_page_end) if printed_page_end is not None else None
+        ),
+        "display_content": str(content),
+    }
+    return Document(page_content=str(search_text), metadata=metadata, id=str(chunk_id))
+
+
+class _PostgresChunkLookupStore:
+    """Async chunk lookup adapter implementing `AsyncChunkLookupStore` over Postgres."""
+
+    def __init__(self, pool: AsyncPoolProtocol) -> None:
+        self._pool = pool
+
+    async def get(
         self,
-        query: str,
-        module: str | None,
-        top_k: int,
-        forward_steps: int = 1,
-        backward_steps: int = 1,
+        *,
+        ids: list[str] | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]:
+        _ = include
+        if not ids:
+            return {"ids": [], "documents": [], "metadatas": []}
+
+        sql = f"{_SELECT_CHUNK_COLUMNS}\nWHERE chunk_id = ANY(%s)"
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, (list(ids),))
+            rows = await cur.fetchall()
+
+        docs = [_row_to_document(row) for row in rows]
+        return {
+            "ids": [str(doc.id) for doc in docs],
+            "documents": [doc.page_content for doc in docs],
+            "metadatas": [dict(doc.metadata) for doc in docs],
+        }
+
+
+class PostgresRetriever:
+    """Async pgvector retriever with metadata-driven bidirectional neighbor expansion."""
+
+    def __init__(
+        self,
+        *,
+        pool: AsyncPoolProtocol,
+        embedder: EmbeddingClient,
+        settings: Settings,
         max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
-    ) -> list[Document]:
-        search_kwargs: dict[str, Any] = {"k": top_k}
-        if module:
-            variants = [
-                module,
-                module.lower(),
-                module.replace(" ", "_"),
-                module.lower().replace(" ", "_"),
-            ]
-            search_kwargs["filter"] = {"module": {"$in": variants}}
+    ) -> None:
+        self._pool = pool
+        self._embedder = embedder
+        self._settings = settings
+        self._max_context_tokens = max_context_tokens
+        self._lookup_store = _PostgresChunkLookupStore(pool)
 
-        raw_docs = self._vectorstore.similarity_search(query, **search_kwargs)
-        if not raw_docs:
-            return []
+    async def verify_startup(self) -> None:
+        """Fail fast on missing tables or incompatible stored embedding model/dim."""
+        async with self._pool.connection() as conn:
+            state_cur = await conn.execute(
+                "SELECT DISTINCT embedding_model, embedding_dim FROM index_state"
+            )
+            rows = await state_cur.fetchall()
+            if not rows:
+                chunk_cur = await conn.execute(
+                    "SELECT DISTINCT embedding_model, embedding_dim FROM chunks"
+                )
+                rows = await chunk_cur.fetchall()
 
-        return expand_neighbor_chunks(
-            raw_docs,
-            self._vectorstore,
-            forward_steps=forward_steps,
-            backward_steps=backward_steps,
-            max_context_tokens=max_context_tokens,
+        pairs = [(str(row[0]), int(row[1])) for row in rows]
+        check_embedding_compatibility(
+            pairs,
+            expected_model=self._embedder.model_name,
+            expected_dim=self._embedder.dimensionality,
         )
+
+    async def count(self) -> int:
+        async with self._pool.connection() as conn:
+            cur = await conn.execute("SELECT COUNT(*) FROM chunks")
+            row = await cur.fetchone()
+        return int(row[0]) if row is not None else 0
 
     async def retrieve(self, query: str, module: str | None, top_k: int) -> list[Document]:
-        return await asyncio.to_thread(self._sync_retrieve, query, module, top_k)
+        if top_k <= 0:
+            return []
+
+        query_vector = Vector(await self._embedder.aembed_query(query))
+        normalized_module = normalize_module_filter(module)
+
+        if normalized_module is not None:
+            sql = (
+                f"{_SELECT_CHUNK_COLUMNS}\n"
+                "WHERE LOWER(doc_id) = LOWER(%s)\n"
+                "ORDER BY embedding <=> %s\n"
+                "LIMIT %s"
+            )
+            params: tuple[Any, ...] = (normalized_module, query_vector, top_k)
+        else:
+            sql = f"{_SELECT_CHUNK_COLUMNS}\nORDER BY embedding <=> %s\nLIMIT %s"
+            params = (query_vector, top_k)
+
+        async with self._pool.connection() as conn:
+            cur = await conn.execute(sql, params)
+            rows = await cur.fetchall()
+
+        primary_docs = [_row_to_document(row) for row in rows]
+        return await expand_neighbor_chunks_async(
+            primary_docs,
+            self._lookup_store,
+            forward_steps=1,
+            backward_steps=1,
+            max_context_tokens=self._max_context_tokens,
+        )
 
 
 def format_docs(docs: Sequence[Document]) -> str:
+    """Format context chunks with module, section path, and page numbers."""
     return format_context_docs(docs)
 
 
@@ -170,3 +316,16 @@ class RAGService:
 
         elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
         return QueryResponse(**cited.model_dump(), latency_ms=elapsed_ms)
+
+
+__all__ = [
+    "AsyncConnectionProtocol",
+    "AsyncCursorProtocol",
+    "AsyncPoolProtocol",
+    "PostgresRetriever",
+    "RAGService",
+    "RetrieverProtocol",
+    "SYSTEM_PROMPT",
+    "format_docs",
+    "normalize_module_filter",
+]

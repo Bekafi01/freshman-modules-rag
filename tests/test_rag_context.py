@@ -3,7 +3,33 @@ from typing import Any
 
 from langchain_core.documents import Document
 
-from src.rag_context import expand_neighbor_chunks, format_context_docs
+from src.rag_context import (
+    expand_neighbor_chunks,
+    expand_neighbor_chunks_async,
+    format_context_docs,
+)
+
+
+@dataclass
+class _StubAsyncLookupStore:
+    docs_by_id: dict[str, Document]
+    get_calls: list[list[str]] = field(default_factory=list)
+
+    async def get(
+        self,
+        *,
+        ids: list[str] | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]:
+        _ = include
+        requested = ids or []
+        self.get_calls.append(list(requested))
+        found_ids = [cid for cid in requested if cid in self.docs_by_id]
+        return {
+            "ids": found_ids,
+            "documents": [self.docs_by_id[cid].page_content for cid in found_ids],
+            "metadatas": [dict(self.docs_by_id[cid].metadata) for cid in found_ids],
+        }
 
 
 @dataclass
@@ -123,3 +149,20 @@ def test_format_context_docs_uses_display_content_and_page_ranges() -> None:
     assert "[history | Unit Five > 5.3 Gadaa System | Pages 95-96]\nTable III rows..." in rendered
     assert "[Module: history" not in rendered
     assert "[logic | Page 41]\nLegacy plain content." in rendered
+
+
+async def test_async_neighbor_expansion_mirrors_sync_behavior() -> None:
+    c0 = _make_linked_doc("c0", 0, page_start=9, page_end=9, display_content="Ch1 start", next_chunk_id="c1")
+    c1 = _make_linked_doc("c1", 1, page_start=10, page_end=10, display_content="Ch1 middle", prev_chunk_id="c0", next_chunk_id="c2")
+    c2 = _make_linked_doc("c2", 2, page_start=10, page_end=11, display_content="Ch1 end", prev_chunk_id="c1", next_chunk_id=None)
+    c3 = _make_linked_doc("c3", 3, section="Chapter 2", page_start=12, page_end=12, display_content="Ch2 start", prev_chunk_id=None)
+
+    store = _StubAsyncLookupStore({"c0": c0, "c1": c1, "c2": c2, "c3": c3})
+    expanded = await expand_neighbor_chunks_async([c2, c1], store)
+    assert [doc.id for doc in expanded] == ["c0", "c1", "c2"]
+    assert all(doc.id != "c3" for doc in expanded)
+
+    store.get_calls.clear()
+    multi = await expand_neighbor_chunks_async([c2], store, forward_steps=2, backward_steps=2)
+    assert [doc.id for doc in multi] == ["c0", "c1", "c2"]
+    assert store.get_calls == [["c1"], ["c0"]]

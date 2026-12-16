@@ -9,9 +9,20 @@ DEFAULT_MAX_CONTEXT_TOKENS = 6000
 
 
 class ChunkLookupStore(Protocol):
-    """Minimal read interface implemented by Chroma and in-memory test doubles."""
+    """Minimal synchronous read interface implemented by Chroma and in-memory test doubles."""
 
     def get(
+        self,
+        *,
+        ids: list[str] | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]: ...
+
+
+class AsyncChunkLookupStore(Protocol):
+    """Minimal asynchronous read interface implemented by Postgres and async test doubles."""
+
+    async def get(
         self,
         *,
         ids: list[str] | None = None,
@@ -69,24 +80,20 @@ def format_context_docs(docs: Sequence[Document]) -> str:
     return "\n\n---\n\n".join(format_context_doc(doc) for doc in docs)
 
 
-def expand_neighbor_chunks(
+def _init_expansion_state(
     docs: Sequence[Document],
-    vectorstore: ChunkLookupStore,
-    *,
-    forward_steps: int = 1,
-    backward_steps: int = 1,
-    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
-) -> list[Document]:
-    """Expand retrieved chunks bidirectionally via prev_chunk_id/next_chunk_id links."""
-    if not docs:
-        return []
-
+) -> tuple[
+    dict[str, Document],
+    dict[str, tuple[int, int, int]],
+    dict[str, int],
+    int,
+    list[tuple[str, int]],
+    list[tuple[str, int]],
+]:
     known_docs: dict[str, Document] = {}
-    # Priority key: (hop_distance, primary_rank, direction_order)
     priorities: dict[str, tuple[int, int, int]] = {}
     seen_order: dict[str, int] = {}
     order_counter = 0
-
     backward_frontier: list[tuple[str, int]] = []
     forward_frontier: list[tuple[str, int]] = []
 
@@ -100,64 +107,98 @@ def expand_neighbor_chunks(
             backward_frontier.append((doc_id, rank))
             forward_frontier.append((doc_id, rank))
 
-    max_hops = max(0, forward_steps, backward_steps)
-    for hop in range(1, max_hops + 1):
-        pending_ids: list[str] = []
-        pending_dirs: dict[str, tuple[int, int, int]] = {}
+    return (
+        known_docs,
+        priorities,
+        seen_order,
+        order_counter,
+        backward_frontier,
+        forward_frontier,
+    )
 
-        if hop <= backward_steps:
-            for src_id, primary_rank in backward_frontier:
-                src_doc = known_docs.get(src_id)
-                if src_doc is None:
-                    continue
-                prev_id = src_doc.metadata.get("prev_chunk_id")
-                if isinstance(prev_id, str) and prev_id.strip() and prev_id not in known_docs:
-                    if prev_id not in pending_dirs:
-                        pending_ids.append(prev_id)
-                        pending_dirs[prev_id] = (hop, primary_rank, 0)
 
-        if hop <= forward_steps:
-            for src_id, primary_rank in forward_frontier:
-                src_doc = known_docs.get(src_id)
-                if src_doc is None:
-                    continue
-                next_id = src_doc.metadata.get("next_chunk_id")
-                if isinstance(next_id, str) and next_id.strip() and next_id not in known_docs:
-                    if next_id not in pending_dirs:
-                        pending_ids.append(next_id)
-                        pending_dirs[next_id] = (hop, primary_rank, 1)
+def _plan_frontier_hop(
+    *,
+    hop: int,
+    backward_frontier: Sequence[tuple[str, int]],
+    forward_frontier: Sequence[tuple[str, int]],
+    known_docs: dict[str, Document],
+    backward_steps: int,
+    forward_steps: int,
+) -> tuple[list[str], dict[str, tuple[int, int, int]]]:
+    pending_ids: list[str] = []
+    pending_dirs: dict[str, tuple[int, int, int]] = {}
 
-        if not pending_ids:
-            break
-
-        fetched = vectorstore.get(ids=pending_ids, include=["documents", "metadatas"])
-        fetched_ids = fetched.get("ids") or []
-        fetched_texts = fetched.get("documents") or []
-        fetched_metas = fetched.get("metadatas") or []
-
-        next_backward_frontier: list[tuple[str, int]] = []
-        next_forward_frontier: list[tuple[str, int]] = []
-
-        for fetched_id, text, meta in zip(fetched_ids, fetched_texts, fetched_metas, strict=False):
-            if not isinstance(fetched_id, str):
+    if hop <= backward_steps:
+        for src_id, primary_rank in backward_frontier:
+            src_doc = known_docs.get(src_id)
+            if src_doc is None:
                 continue
-            meta_dict = dict(meta) if isinstance(meta, dict) else {}
-            doc_obj = Document(page_content=str(text), metadata=meta_dict, id=fetched_id)
-            known_docs[fetched_id] = doc_obj
-            prio = pending_dirs.get(fetched_id, (hop, len(docs), 2))
-            priorities[fetched_id] = prio
-            if fetched_id not in seen_order:
-                seen_order[fetched_id] = order_counter
-                order_counter += 1
+            prev_id = src_doc.metadata.get("prev_chunk_id")
+            if isinstance(prev_id, str) and prev_id.strip() and prev_id not in known_docs:
+                if prev_id not in pending_dirs:
+                    pending_ids.append(prev_id)
+                    pending_dirs[prev_id] = (hop, primary_rank, 0)
 
-            if prio[2] == 0:
-                next_backward_frontier.append((fetched_id, prio[1]))
-            else:
-                next_forward_frontier.append((fetched_id, prio[1]))
+    if hop <= forward_steps:
+        for src_id, primary_rank in forward_frontier:
+            src_doc = known_docs.get(src_id)
+            if src_doc is None:
+                continue
+            next_id = src_doc.metadata.get("next_chunk_id")
+            if isinstance(next_id, str) and next_id.strip() and next_id not in known_docs:
+                if next_id not in pending_dirs:
+                    pending_ids.append(next_id)
+                    pending_dirs[next_id] = (hop, primary_rank, 1)
 
-        backward_frontier = next_backward_frontier
-        forward_frontier = next_forward_frontier
+    return pending_ids, pending_dirs
 
+
+def _apply_fetched_neighbors(
+    *,
+    fetched: dict[str, Any],
+    pending_dirs: dict[str, tuple[int, int, int]],
+    hop: int,
+    num_primary: int,
+    known_docs: dict[str, Document],
+    priorities: dict[str, tuple[int, int, int]],
+    seen_order: dict[str, int],
+    order_counter: int,
+) -> tuple[list[tuple[str, int]], list[tuple[str, int]], int]:
+    fetched_ids = fetched.get("ids") or []
+    fetched_texts = fetched.get("documents") or []
+    fetched_metas = fetched.get("metadatas") or []
+
+    next_backward_frontier: list[tuple[str, int]] = []
+    next_forward_frontier: list[tuple[str, int]] = []
+
+    for fetched_id, text, meta in zip(fetched_ids, fetched_texts, fetched_metas, strict=False):
+        if not isinstance(fetched_id, str):
+            continue
+        meta_dict = dict(meta) if isinstance(meta, dict) else {}
+        doc_obj = Document(page_content=str(text), metadata=meta_dict, id=fetched_id)
+        known_docs[fetched_id] = doc_obj
+        prio = pending_dirs.get(fetched_id, (hop, num_primary, 2))
+        priorities[fetched_id] = prio
+        if fetched_id not in seen_order:
+            seen_order[fetched_id] = order_counter
+            order_counter += 1
+
+        if prio[2] == 0:
+            next_backward_frontier.append((fetched_id, prio[1]))
+        else:
+            next_forward_frontier.append((fetched_id, prio[1]))
+
+    return next_backward_frontier, next_forward_frontier, order_counter
+
+
+def _select_and_order_expanded_docs(
+    *,
+    known_docs: dict[str, Document],
+    priorities: dict[str, tuple[int, int, int]],
+    seen_order: dict[str, int],
+    max_context_tokens: int,
+) -> list[Document]:
     # Enforce token budget prioritizing primary hits (hop=0) before neighbor expansions
     ordered_candidates = sorted(known_docs, key=lambda cid: priorities[cid])
     retained_ids: list[str] = []
@@ -171,3 +212,111 @@ def expand_neighbor_chunks(
 
     retained_ids.sort(key=lambda cid: _reading_order_key(known_docs[cid], seen_order[cid]))
     return [known_docs[cid] for cid in retained_ids]
+
+
+def expand_neighbor_chunks(
+    docs: Sequence[Document],
+    vectorstore: ChunkLookupStore,
+    *,
+    forward_steps: int = 1,
+    backward_steps: int = 1,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+) -> list[Document]:
+    """Expand retrieved chunks bidirectionally via prev_chunk_id/next_chunk_id links."""
+    if not docs:
+        return []
+
+    (
+        known_docs,
+        priorities,
+        seen_order,
+        order_counter,
+        backward_frontier,
+        forward_frontier,
+    ) = _init_expansion_state(docs)
+
+    max_hops = max(0, forward_steps, backward_steps)
+    for hop in range(1, max_hops + 1):
+        pending_ids, pending_dirs = _plan_frontier_hop(
+            hop=hop,
+            backward_frontier=backward_frontier,
+            forward_frontier=forward_frontier,
+            known_docs=known_docs,
+            backward_steps=backward_steps,
+            forward_steps=forward_steps,
+        )
+        if not pending_ids:
+            break
+
+        fetched = vectorstore.get(ids=pending_ids, include=["documents", "metadatas"])
+        backward_frontier, forward_frontier, order_counter = _apply_fetched_neighbors(
+            fetched=fetched,
+            pending_dirs=pending_dirs,
+            hop=hop,
+            num_primary=len(docs),
+            known_docs=known_docs,
+            priorities=priorities,
+            seen_order=seen_order,
+            order_counter=order_counter,
+        )
+
+    return _select_and_order_expanded_docs(
+        known_docs=known_docs,
+        priorities=priorities,
+        seen_order=seen_order,
+        max_context_tokens=max_context_tokens,
+    )
+
+
+async def expand_neighbor_chunks_async(
+    docs: Sequence[Document],
+    vectorstore: AsyncChunkLookupStore,
+    *,
+    forward_steps: int = 1,
+    backward_steps: int = 1,
+    max_context_tokens: int = DEFAULT_MAX_CONTEXT_TOKENS,
+) -> list[Document]:
+    """Async mirror of expand_neighbor_chunks sharing identical selection and ordering logic."""
+    if not docs:
+        return []
+
+    (
+        known_docs,
+        priorities,
+        seen_order,
+        order_counter,
+        backward_frontier,
+        forward_frontier,
+    ) = _init_expansion_state(docs)
+
+    max_hops = max(0, forward_steps, backward_steps)
+    for hop in range(1, max_hops + 1):
+        pending_ids, pending_dirs = _plan_frontier_hop(
+            hop=hop,
+            backward_frontier=backward_frontier,
+            forward_frontier=forward_frontier,
+            known_docs=known_docs,
+            backward_steps=backward_steps,
+            forward_steps=forward_steps,
+        )
+        if not pending_ids:
+            break
+
+        fetched = await vectorstore.get(ids=pending_ids, include=["documents", "metadatas"])
+        backward_frontier, forward_frontier, order_counter = _apply_fetched_neighbors(
+            fetched=fetched,
+            pending_dirs=pending_dirs,
+            hop=hop,
+            num_primary=len(docs),
+            known_docs=known_docs,
+            priorities=priorities,
+            seen_order=seen_order,
+            order_counter=order_counter,
+        )
+
+    return _select_and_order_expanded_docs(
+        known_docs=known_docs,
+        priorities=priorities,
+        seen_order=seen_order,
+        max_context_tokens=max_context_tokens,
+    )

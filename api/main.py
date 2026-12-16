@@ -6,23 +6,31 @@ import httpx
 from fastapi import Depends, FastAPI, Request
 
 from api.config import Settings, get_settings
-from api.rag_service import ChromaNeighborRetriever, RAGService, RetrieverProtocol
+from api.rag_service import PostgresRetriever, RAGService, RetrieverProtocol
 from api.schemas import HealthResponse, QueryRequest, QueryResponse
+from src.embeddings import GeminiEmbeddingClient
+from src.pg_store import create_async_pool
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = get_settings()
     http_client = httpx.AsyncClient()
-    retriever = ChromaNeighborRetriever(settings)
+    pool = create_async_pool(settings=settings)
+    embedder = GeminiEmbeddingClient(settings=settings)
+    retriever = PostgresRetriever(pool=pool, embedder=embedder, settings=settings)
 
-    app.state.settings = settings
-    app.state.http_client = http_client
-    app.state.retriever = retriever
+    await pool.open(wait=True)
     try:
+        await retriever.verify_startup()
+        app.state.settings = settings
+        app.state.http_client = http_client
+        app.state.pool = pool
+        app.state.retriever = retriever
         yield
     finally:
         await http_client.aclose()
+        await pool.close()
 
 
 app = FastAPI(title="Freshman Modules RAG API", version="0.2.0", lifespan=lifespan)
@@ -53,7 +61,7 @@ async def health(
         status="ok",
         app_name=settings.app_name,
         environment=settings.app_env,
-        vector_count=retriever.count(),
+        vector_count=await retriever.count(),
     )
 
 
