@@ -262,3 +262,36 @@ def test_resolve_database_url_and_pool_validation(monkeypatch: Any) -> None:
             pg_pool_min_size=5,
             pg_pool_max_size=2,
         )
+
+
+def test_ensure_schema_runs_all_ordered_migrations_by_default(
+    monkeypatch: Any,
+    tmp_path: Any,
+) -> None:
+    fake_conn = _FakePgConnection()
+    monkeypatch.setattr("src.pg_store.psycopg.connect", lambda dsn, **kw: fake_conn)
+
+    store = PgChunkStore(dsn="postgresql://user:pass@host/db", embedding_dim=1536)
+    store.ensure_schema()
+
+    assert fake_conn.committed is True
+    executed_sqls = [sql for sql, _ in fake_conn.executed]
+    assert len(executed_sqls) >= 2
+    chunks_idx = next(i for i, sql in enumerate(executed_sqls) if "CREATE TABLE IF NOT EXISTS chunks" in sql)
+    feedback_idx = next(
+        i for i, sql in enumerate(executed_sqls) if "CREATE TABLE IF NOT EXISTS query_feedback" in sql
+    )
+    assert chunks_idx < feedback_idx
+
+    # Explicit custom migration_path override remains backward-compatible (runs only that file)
+    custom_sql = tmp_path / "custom.sql"
+    custom_sql.write_text("CREATE TABLE IF NOT EXISTS custom_only (id INT);", encoding="utf-8")
+    fake_conn_custom = _FakePgConnection()
+    monkeypatch.setattr("src.pg_store.psycopg.connect", lambda dsn, **kw: fake_conn_custom)
+    custom_store = PgChunkStore(
+        dsn="postgresql://user:pass@host/db",
+        migration_path=custom_sql,
+    )
+    custom_store.ensure_schema()
+    assert len(fake_conn_custom.executed) == 1
+    assert "CREATE TABLE IF NOT EXISTS custom_only" in fake_conn_custom.executed[0][0]

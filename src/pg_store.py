@@ -13,9 +13,8 @@ from api.config import Settings, resolve_database_url
 from src.embeddings import canonical_embedding_model
 from src.schemas import ChunkRecord
 
-DEFAULT_MIGRATION_PATH = (
-    Path(__file__).resolve().parent.parent / "migrations" / "001_stage3_pgvector.sql"
-)
+DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
+DEFAULT_MIGRATION_PATH = DEFAULT_MIGRATIONS_DIR / "001_stage3_pgvector.sql"
 
 _INSERT_CHUNK_SQL = """
 INSERT INTO chunks (
@@ -154,13 +153,18 @@ def load_migration_sql(
             f"embedding_dim must be between 128 and 2000 for pgvector HNSW, got {embedding_dim}."
         )
     sql = migration_path.read_text(encoding="utf-8")
-    if embedding_dim != 1536:
-        target = "embedding vector(1536) NOT NULL"
-        replacement = f"embedding vector({int(embedding_dim)}) NOT NULL"
-        if target not in sql:
-            raise ValueError(f"Expected `{target}` in {migration_path} for dimension substitution.")
-        sql = sql.replace(target, replacement, 1)
+    target = "embedding vector(1536) NOT NULL"
+    if embedding_dim != 1536 and target in sql:
+        sql = sql.replace(target, f"embedding vector({int(embedding_dim)}) NOT NULL", 1)
     return sql
+
+
+def list_migration_files(migrations_dir: Path = DEFAULT_MIGRATIONS_DIR) -> list[Path]:
+    """Return ordered `.sql` migration scripts under `migrations_dir`."""
+    files = sorted(migrations_dir.glob("*.sql"))
+    if not files:
+        raise FileNotFoundError(f"No .sql migration files found in {migrations_dir}.")
+    return files
 
 
 def _build_chunk_insert_rows(
@@ -255,7 +259,8 @@ class PgChunkStore:
         dsn: str | None = None,
         settings: Settings | None = None,
         embedding_dim: int | None = None,
-        migration_path: Path = DEFAULT_MIGRATION_PATH,
+        migration_path: Path | None = None,
+        migrations_dir: Path = DEFAULT_MIGRATIONS_DIR,
         connect_timeout: float | None = None,
     ) -> None:
         self._dsn = resolve_database_url(database_url=dsn, settings=settings, direct=True)
@@ -269,6 +274,7 @@ class PgChunkStore:
                 f"embedding_dim must be between 128 and 2000, got {self._embedding_dim}."
             )
         self._migration_path = migration_path
+        self._migrations_dir = migrations_dir
         self._connect_timeout = (
             connect_timeout
             if connect_timeout is not None
@@ -282,12 +288,15 @@ class PgChunkStore:
         return conn
 
     def ensure_schema(self) -> None:
-        ddl = load_migration_sql(
-            self._migration_path,
-            embedding_dim=self._embedding_dim,
+        paths = (
+            [self._migration_path]
+            if self._migration_path is not None
+            else list_migration_files(self._migrations_dir)
         )
+        ddls = [load_migration_sql(path, embedding_dim=self._embedding_dim) for path in paths]
         with self._connect(with_vector=False) as conn:
-            conn.execute(ddl)
+            for ddl in ddls:
+                conn.execute(ddl)
             conn.commit()
 
     def get_index_states(self) -> dict[str, IndexedDocumentState]:
