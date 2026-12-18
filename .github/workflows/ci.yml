@@ -1,0 +1,106 @@
+name: CI & Evaluation Gate
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pr-checks:
+    name: PR Hygiene, Lint, Typecheck & Offline Tests
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ensure no tracked .env secret files
+        run: |
+          if git ls-files | grep -E '^\.env($|\.)' | grep -v '^\.env\.example$'; then
+            echo "ERROR: Environment secret file is tracked in git!"
+            exit 1
+          fi
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and locked dependencies
+        run: uv sync --locked --dev
+
+      - name: Ruff lint check
+        run: uv run ruff check api app.py src tests
+
+      - name: Strict mypy check
+        run: uv run mypy .
+
+      - name: Offline pytest suite
+        run: uv run pytest -q
+
+      - name: Validate golden evaluation dataset offline
+        run: uv run python -m src.evaluate --mode offline --fail-on-regression
+
+  eval-gate:
+    name: Live Evaluation & Regression Gate
+    runs-on: ubuntu-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check required live evaluation secrets
+        id: check_secrets
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+        run: |
+          if [ -n "${GEMINI_API_KEY:-}" ] && [ -n "${DATABASE_URL:-}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping live eval-gate: GEMINI_API_KEY or DATABASE_URL secret not configured."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install uv
+        if: steps.check_secrets.outputs.configured == 'true'
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and locked dependencies
+        if: steps.check_secrets.outputs.configured == 'true'
+        run: uv sync --locked --dev
+
+      - name: Run live Stage 5 evaluation & regression gate
+        if: steps.check_secrets.outputs.configured == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          RERANKER_ENABLED: ${{ vars.RERANKER_ENABLED || 'false' }}
+          RERANKER_PROVIDER: ${{ vars.RERANKER_PROVIDER || 'none' }}
+          RERANKER_API_KEY: ${{ secrets.RERANKER_API_KEY }}
+        run: uv run python -m src.evaluate --mode live --fail-on-regression
+
+      - name: Upload live evaluation results artifact
+        if: always() && steps.check_secrets.outputs.configured == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: data/eval_results.json
+          if-no-files-found: warn

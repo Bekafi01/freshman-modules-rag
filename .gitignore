@@ -43,3 +43,9 @@ desktop.ini
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
+.neon
+node_modules/
+chroma_db/
+data/eval_ablation.json
+data/eval_results.json
+
