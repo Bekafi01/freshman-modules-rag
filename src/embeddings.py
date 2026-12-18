@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -20,6 +21,9 @@ from src.chunk import count_tokens
 DEFAULT_EMBEDDING_MODEL = "models/gemini-embedding-001"
 
 TRANSIENT_EMBEDDING_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
+_RETRY_IN_PATTERN = re.compile(r"retry in (\d+(?:\.\d+)?)s", re.IGNORECASE)
+_RETRY_DELAY_PATTERN = re.compile(r"^(\d+(?:\.\d+)?)s$", re.IGNORECASE)
+_MAX_RETRY_HINT_SECONDS = 90.0
 DEFAULT_CANARY_PROBES: tuple[str, ...] = (
     "Newton's second law states that force equals mass times acceleration.",
     "Deductive reasoning derives valid conclusions from general premises.",
@@ -93,10 +97,73 @@ def _plan_embedding_batches(
     return batches
 
 
+def _is_daily_quota_error(exc: errors.APIError) -> bool:
+    """Detect daily quota exhaustion (`PerDay`), which cannot clear within seconds."""
+    raw_details = exc.details
+    if isinstance(raw_details, dict):
+        error_obj = raw_details.get("error")
+        if isinstance(error_obj, dict):
+            detail_items = error_obj.get("details")
+            if isinstance(detail_items, list):
+                quota_ids: list[str] = []
+                for item in detail_items:
+                    if not isinstance(item, dict):
+                        continue
+                    violations = item.get("violations")
+                    if not isinstance(violations, list):
+                        continue
+                    for violation in violations:
+                        if isinstance(violation, dict):
+                            quota_ids.append(str(violation.get("quotaId", "")))
+                            quota_ids.append(str(violation.get("description", "")))
+                combined_quota = " ".join(quota_ids).lower()
+                if ("perday" in combined_quota or "per day" in combined_quota) and (
+                    "perminute" not in combined_quota and "per minute" not in combined_quota
+                ):
+                    return True
+    combined_text = f"{exc.message or ''} {exc}".lower()
+    has_day = "perday" in combined_text or "per day limit" in combined_text
+    has_minute = "perminute" in combined_text or "per minute limit" in combined_text
+    return has_day and not has_minute
+
+
+def _extract_retry_after_seconds(exc: Exception) -> float | None:
+    """Extract positive server `retryDelay` / `retry in Xs` hints from Gemini APIError."""
+    if not isinstance(exc, errors.APIError):
+        return None
+    candidates: list[float] = []
+    raw_details = exc.details
+    if isinstance(raw_details, dict):
+        error_obj = raw_details.get("error")
+        if isinstance(error_obj, dict):
+            detail_items = error_obj.get("details")
+            if isinstance(detail_items, list):
+                for item in detail_items:
+                    if not isinstance(item, dict):
+                        continue
+                    retry_delay = item.get("retryDelay")
+                    if isinstance(retry_delay, str):
+                        match = _RETRY_DELAY_PATTERN.match(retry_delay.strip())
+                        if match:
+                            val = float(match.group(1))
+                            if 0.0 < val <= _MAX_RETRY_HINT_SECONDS:
+                                candidates.append(val)
+    for text in (exc.message or "", str(exc)):
+        for match in _RETRY_IN_PATTERN.finditer(text):
+            val = float(match.group(1))
+            if 0.0 < val <= _MAX_RETRY_HINT_SECONDS:
+                candidates.append(val)
+    return max(candidates) if candidates else None
+
+
 def _is_retryable_embedding_error(exc: Exception) -> bool:
-    """Retry only transient HTTP status codes and transport failures, never 4xx client errors."""
+    """Retry only transient HTTP status codes and transport failures, never daily caps or 4xx."""
     if isinstance(exc, errors.APIError):
-        return exc.code in TRANSIENT_EMBEDDING_STATUS_CODES
+        if exc.code not in TRANSIENT_EMBEDDING_STATUS_CODES:
+            return False
+        if exc.code == 429 and _is_daily_quota_error(exc):
+            return False
+        return True
     return isinstance(exc, (httpx.TransportError, TimeoutError, ConnectionError))
 
 
@@ -110,6 +177,28 @@ def _compute_backoff_delay(
     base_delay = float(min(max_backoff_seconds, initial_backoff_seconds * (2**attempt)))
     jitter = max(0.0, float(rng_fn(0.0, base_delay * 0.25)))
     return float(base_delay + jitter)
+
+
+def _compute_retry_delay(
+    attempt: int,
+    exc: Exception,
+    *,
+    initial_backoff_seconds: float,
+    max_backoff_seconds: float,
+    rng_fn: Callable[[float, float], float],
+) -> float:
+    backoff = _compute_backoff_delay(
+        attempt,
+        initial_backoff_seconds=initial_backoff_seconds,
+        max_backoff_seconds=max_backoff_seconds,
+        rng_fn=rng_fn,
+    )
+    retry_after = _extract_retry_after_seconds(exc)
+    if retry_after is None:
+        return backoff
+    hint_jitter = max(0.0, float(rng_fn(0.25, 1.0)))
+    hinted = min(_MAX_RETRY_HINT_SECONDS, retry_after + hint_jitter)
+    return float(max(backoff, hinted))
 
 
 def _extract_normalized_vectors(
@@ -148,7 +237,7 @@ class GeminiEmbeddingClient:
         dimensionality: int | None = None,
         batch_size: int | None = None,
         max_batch_tokens: int | None = None,
-        max_retries: int = 4,
+        max_retries: int = 5,
         initial_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 30.0,
         client: genai.Client | None = None,
@@ -205,7 +294,10 @@ class GeminiEmbeddingClient:
             self._client = client
         else:
             resolved_key = resolve_gemini_api_key(api_key=api_key, settings=settings)
-            self._client = genai.Client(api_key=resolved_key)
+            self._client = genai.Client(
+                api_key=resolved_key,
+                http_options=types.HttpOptions(retry_options=types.HttpRetryOptions(attempts=1)),
+            )
 
     @property
     def model_name(self) -> str:
@@ -238,8 +330,9 @@ class GeminiEmbeddingClient:
             except Exception as exc:
                 if not _is_retryable_embedding_error(exc) or attempt >= self._max_retries:
                     raise
-                delay = _compute_backoff_delay(
+                delay = _compute_retry_delay(
                     attempt,
+                    exc,
                     initial_backoff_seconds=self._initial_backoff_seconds,
                     max_backoff_seconds=self._max_backoff_seconds,
                     rng_fn=self._rng_fn,
@@ -264,8 +357,9 @@ class GeminiEmbeddingClient:
             except Exception as exc:
                 if not _is_retryable_embedding_error(exc) or attempt >= self._max_retries:
                     raise
-                delay = _compute_backoff_delay(
+                delay = _compute_retry_delay(
                     attempt,
+                    exc,
                     initial_backoff_seconds=self._initial_backoff_seconds,
                     max_backoff_seconds=self._max_backoff_seconds,
                     rng_fn=self._rng_fn,

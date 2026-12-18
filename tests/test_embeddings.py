@@ -203,3 +203,83 @@ def test_embed_does_not_retry_400_and_canary_validates_dim_and_norm() -> None:
 
     with pytest.raises(ValueError, match="not unit L2-normalized"):
         verify_embedding_canary(_BadNormEmbedder())
+
+
+def test_embed_honors_per_minute_retry_delay_and_fails_fast_on_daily_quota() -> None:
+    dim = 128
+    raw_vec = [1.0, 0.0] + [0.0] * (dim - 2)
+    slept: list[float] = []
+
+    per_minute_429 = errors.APIError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "message": "Rate limit hit. Please retry in 10.2s.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "EmbedContentRequestsPerMinute-FreeTier"}],
+                    },
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "10s",
+                    },
+                ],
+            }
+        },
+    )
+    sync_models = _FakeSyncModels(outcomes=[per_minute_429, _dummy_response([raw_vec])])
+    fake_client = _FakeGenaiClient(
+        models=sync_models,
+        aio=_FakeAio(models=_FakeAsyncModels(outcomes=[])),
+    )
+    embedder = GeminiEmbeddingClient(
+        api_key="test-key",
+        dimensionality=dim,
+        max_retries=2,
+        initial_backoff_seconds=1.0,
+        max_backoff_seconds=5.0,
+        client=fake_client,  # type: ignore[arg-type]
+        sleep_fn=slept.append,
+        rng_fn=lambda lo, _hi: lo,
+    )
+    result = embedder.embed_query("rate limit probe")
+    assert len(result) == dim
+    assert len(sync_models.calls) == 2
+    assert len(slept) == 1
+    assert slept[0] >= 10.2
+
+    slept_daily: list[float] = []
+    per_day_429 = errors.APIError(
+        429,
+        {
+            "error": {
+                "code": 429,
+                "message": "Embed content requests per day limit exceeded. Please retry in 60000s.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                        "violations": [{"quotaId": "EmbedContentRequestsPerDay-FreeTier"}],
+                    }
+                ],
+            }
+        },
+    )
+    daily_models = _FakeSyncModels(outcomes=[per_day_429])
+    daily_client = _FakeGenaiClient(
+        models=daily_models,
+        aio=_FakeAio(models=_FakeAsyncModels(outcomes=[])),
+    )
+    daily_embedder = GeminiEmbeddingClient(
+        api_key="test-key",
+        dimensionality=dim,
+        max_retries=3,
+        client=daily_client,  # type: ignore[arg-type]
+        sleep_fn=slept_daily.append,
+    )
+    with pytest.raises(errors.APIError):
+        daily_embedder.embed_query("daily quota probe")
+    assert len(daily_models.calls) == 1
+    assert slept_daily == []
+

@@ -139,6 +139,7 @@ def sync_textbooks_to_store(
             continue
 
         # Embed all chunks BEFORE deleting/replacing the module's existing DB rows.
+        print(f"Embedding {cleaned_doc.module} ({len(records)} chunks)...", flush=True)
         vectors = embedder.embed_documents([record.search_text for record in records]) if records else []
         norm_min, norm_max = _update_norm_bounds(vectors, norm_min, norm_max)
 
@@ -153,6 +154,7 @@ def sync_textbooks_to_store(
             embedding_model=embedder.model_name,
             embedding_dim=embedder.dimensionality,
         )
+        print(f"Indexed {cleaned_doc.module}: {len(records)} chunks stored.", flush=True)
         chunks_embedded += len(records)
         docs_reindexed += 1
         reindexed_modules.append(cleaned_doc.module)
