@@ -64,7 +64,7 @@ python_version = "3.12"
 strict = true
 warn_unused_configs = true
 plugins = ["pydantic.mypy"]
-exclude = ["^app\\.py$", "^src/(?:evaluate|retrieve)\\.py$", "^scripts/"]
+exclude = ["^app\\.py$", "^src/retrieve\\.py$", "^scripts/"]
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
