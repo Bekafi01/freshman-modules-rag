@@ -19,4 +19,5 @@ eval/
 scripts/
 tests/
 app.py
+docker-compose.yml
 README.md
