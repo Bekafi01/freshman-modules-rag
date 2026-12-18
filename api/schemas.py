@@ -82,8 +82,42 @@ class CitedAnswer(BaseModel):
     module: str = Field(description="Textbook module where the answer was found.")
     page_numbers: list[int] = Field(description="Exact page numbers supporting the answer.")
     confidence: Literal["high", "medium", "low"]
+    cited_chunk_ids: list[str] = Field(default_factory=list)
+    refused: bool = False
+
+
+class GenerationTelemetry(BaseModel):
+    trace_id: str
+    prompt_version: str
+    provider_used: str
+    model_used: str
+    cache_hit: bool = False
+    ttft_ms: float | None = None
+    generation_ms: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    citation_verified: bool = True
+    stripped_citations_count: int = 0
+    guardrail_flags: list[str] = Field(default_factory=list)
+    degraded_mode: str | None = None
 
 
 class QueryResponse(CitedAnswer):
     latency_ms: float
     retrieval_telemetry: RetrievalTelemetry | None = None
+    generation_telemetry: GenerationTelemetry | None = None
+
+
+class FeedbackRequest(BaseModel):
+    trace_id: str = Field(min_length=1, max_length=128)
+    rating: Literal[-1, 1]
+    category: str | None = Field(default=None, max_length=64)
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class FeedbackResponse(BaseModel):
+    feedback_id: str
+    trace_id: str
+    rating: Literal[-1, 1]
+    status: Literal["recorded"] = "recorded"

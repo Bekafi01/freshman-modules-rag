@@ -1,25 +1,35 @@
-import asyncio
+import hashlib
+import json
 import logging
 import time
-from collections.abc import Sequence
+import uuid
+from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager
 from typing import Any, Literal, Protocol, runtime_checkable
 
 import httpx
-from fastapi import HTTPException, status
+from fastapi import HTTPException
 from langchain_core.documents import Document
 from pgvector import Vector
-from pydantic import ValidationError
 
 from api.config import Settings
 from api.schemas import (
-    CitedAnswer,
+    GenerationTelemetry,
     QueryResponse,
     RetrievalTelemetry,
     RetrievedBlock,
     RetrieveResponse,
 )
 from src.embeddings import EmbeddingClient
+from src.guardrails import (
+    build_insufficient_evidence_answer,
+    extract_verified_stream_citations,
+    mask_pii,
+    scan_output_safety,
+    screen_user_input,
+    should_pre_refuse,
+    verify_output_and_citations,
+)
 from src.hybrid_sql import (
     SELECT_CHUNK_COLUMNS as _SELECT_CHUNK_COLUMNS,
 )
@@ -29,11 +39,18 @@ from src.hybrid_sql import (
 from src.hybrid_sql import (
     row_to_document as _row_to_document,
 )
+from src.llm_gateway import LLMGateway, LLMGatewayProtocol
+from src.observability import LangfuseObserver, log_query_telemetry
 from src.pg_store import check_embedding_compatibility
+from src.prompts import (
+    DEFAULT_PROMPT_REGISTRY,
+    DEFAULT_SYSTEM_PROMPT,
+    PromptRegistry,
+    PromptTemplate,
+)
 from src.rag_context import (
     AssembledContextBlock,
     expand_neighbor_chunks_async,
-    format_assembled_blocks,
     format_context_docs,
     merge_contiguous_docs,
     prune_near_duplicates,
@@ -43,6 +60,11 @@ from src.reranker import (
     RerankCandidate,
     RerankerProtocol,
     is_low_confidence,
+)
+from src.response_cache import (
+    InMemoryTTLCache,
+    ResponseCacheProtocol,
+    build_response_cache_key,
 )
 from src.retrieval_pre import (
     NoOpQueryEnhancer,
@@ -57,13 +79,7 @@ from src.schemas import BlockType
 
 logger = logging.getLogger(__name__)
 
-SYSTEM_PROMPT = (
-    "You are an academic tutor for Ethiopian university freshman students. "
-    "Answer clearly and concisely based ONLY on the provided textbook context. "
-    "Always cite the module and page numbers where you found the evidence. "
-    'If the answer cannot be found in the context, reply with: '
-    '"I cannot find this information in the provided textbook." and set confidence to "low".'
-)
+SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 
 
 class AsyncCursorProtocol(Protocol):
@@ -165,9 +181,14 @@ class PostgresRetriever:
         )
         self._lookup_store = _PostgresChunkLookupStore(pool)
         self._supports_iterative_scan = False
+        self._index_version = "default"
+
+    @property
+    def index_version(self) -> str:
+        return self._index_version
 
     async def verify_startup(self) -> None:
-        """Fail fast on missing tables or incompatible stored embedding model/dim."""
+        """Fail fast on missing tables, check embedding compatibility, and compute index_version."""
         async with self._pool.connection() as conn:
             state_cur = await conn.execute(
                 "SELECT DISTINCT embedding_model, embedding_dim FROM index_state"
@@ -187,6 +208,22 @@ class PostgresRetriever:
                 self._supports_iterative_scan = probe_row is not None
             except Exception:
                 self._supports_iterative_scan = False
+
+            try:
+                ver_cur = await conn.execute(
+                    "SELECT doc_id, doc_hash, parser_version, chunker_version, chunk_count "
+                    "FROM index_state ORDER BY doc_id ASC"
+                )
+                ver_rows = await ver_cur.fetchall()
+                if ver_rows:
+                    payload = "|".join(
+                        f"{r[0]}:{r[1]}:{r[2]}:{r[3]}:{r[4]}" for r in ver_rows
+                    )
+                    self._index_version = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+                else:
+                    self._index_version = "default"
+            except Exception:
+                self._index_version = "default"
 
         pairs = [(str(row[0]), int(row[1])) for row in rows]
         check_embedding_compatibility(
@@ -292,7 +329,9 @@ class PostgresRetriever:
         rows = await self._execute_search_query(
             sql,
             params,
-            use_iterative_scan=is_filtered and query_vector is not None and self._supports_iterative_scan,
+            use_iterative_scan=(
+                is_filtered and query_vector is not None and self._supports_iterative_scan
+            ),
         )
         db_ms = round((time.perf_counter() - t_db) * 1000, 2)
 
@@ -480,46 +519,124 @@ def format_docs(docs: Sequence[Document]) -> str:
     return format_context_docs(docs)
 
 
-def _format_retrieved_blocks_for_llm(blocks: Sequence[RetrievedBlock]) -> str:
-    assembled = [
-        AssembledContextBlock(
-            chunk_id=b.chunk_id,
-            merged_chunk_ids=b.merged_chunk_ids,
-            doc_id=b.doc_id,
-            section_path=b.section_path,
-            block_type=b.block_type,
-            content=b.content,
-            page_start=b.page_start,
-            page_end=b.page_end,
-            printed_page_start=b.printed_page_start,
-            printed_page_end=b.printed_page_end,
-            token_count=b.token_count,
-            is_expanded=b.is_expanded,
-            dense_score=b.dense_score,
-            dense_rank=b.dense_rank,
-            lexical_score=b.lexical_score,
-            lexical_rank=b.lexical_rank,
-            rrf_score=b.rrf_score,
-            rerank_score=b.rerank_score,
+def _docs_to_retrieved_blocks(docs: Sequence[Document]) -> list[RetrievedBlock]:
+    blocks: list[RetrievedBlock] = []
+    for idx, doc in enumerate(docs):
+        meta = doc.metadata
+        cid = str(doc.id or meta.get("chunk_id") or f"doc_{idx}")
+        page_start = int(meta.get("page_start") or meta.get("page_number") or 1)
+        page_end = int(meta.get("page_end") or page_start)
+        content = str(meta.get("display_content") or doc.page_content).strip()
+        blocks.append(
+            RetrievedBlock(
+                chunk_id=cid,
+                merged_chunk_ids=[cid],
+                doc_id=str(meta.get("doc_id") or meta.get("module") or "Unknown"),
+                section_path=str(meta.get("section_path") or ""),
+                block_type=str(meta.get("block_type") or "prose"),
+                content=content,
+                page_start=page_start,
+                page_end=page_end,
+                printed_page_start=meta.get("printed_page_start"),
+                printed_page_end=meta.get("printed_page_end"),
+                token_count=max(1, len(content.split())),
+                is_expanded=bool(meta.get("is_expanded", False)),
+            )
         )
-        for b in blocks
-    ]
-    return format_assembled_blocks(assembled)
+    return blocks
+
+
+def _format_sse_event(event: str, data: dict[str, Any]) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
 
 
 class RAGService:
-    """Async RAG orchestrator enforcing concurrency limits and HTTP error boundaries."""
+    """Async Stage 5 orchestrator: guardrails -> retrieval -> cache -> gateway -> verifier -> telemetry."""
 
     def __init__(
         self,
         settings: Settings,
         retriever: RetrieverProtocol,
         http_client: httpx.AsyncClient,
+        *,
+        prompt_registry: PromptRegistry | None = None,
+        gateway: LLMGatewayProtocol | None = None,
+        cache: ResponseCacheProtocol | None = None,
+        observer: LangfuseObserver | None = None,
     ) -> None:
         self._settings = settings
         self._retriever = retriever
         self._http_client = http_client
-        self._semaphore = asyncio.Semaphore(settings.max_concurrent_llm_calls)
+        self._prompt_registry = prompt_registry or DEFAULT_PROMPT_REGISTRY
+        self._gateway: LLMGatewayProtocol = (
+            gateway if gateway is not None else LLMGateway(settings=settings, http_client=http_client)
+        )
+        self._cache: ResponseCacheProtocol = (
+            cache
+            if cache is not None
+            else InMemoryTTLCache(
+                enabled=settings.response_cache_enabled,
+                ttl_seconds=settings.response_cache_ttl_seconds,
+                max_entries=settings.response_cache_max_entries,
+            )
+        )
+        self._observer = (
+            observer
+            if observer is not None
+            else LangfuseObserver(
+                public_key=settings.langfuse_public_key,
+                secret_key=settings.langfuse_secret_key,
+                host=settings.langfuse_host,
+                http_client=http_client,
+            )
+        )
+
+    def _canary_value(self) -> str | None:
+        if self._settings.canary_token is None:
+            return None
+        val = self._settings.canary_token.get_secret_value().strip()
+        return val or None
+
+    def _cache_key(
+        self,
+        *,
+        normalized_query: str,
+        effective_module: str | None,
+        block_type: BlockType | None,
+        top_k: int,
+        prompt_tpl: PromptTemplate,
+        scope_key: str,
+    ) -> str:
+        index_version = str(getattr(self._retriever, "index_version", "default"))
+        return build_response_cache_key(
+            normalized_query=normalized_query,
+            effective_module=effective_module,
+            block_type=block_type,
+            top_k=top_k,
+            index_version=index_version,
+            prompt_version=prompt_tpl.prompt_version,
+            model_chain_sig=self._gateway.model_chain_signature,
+            scope_key=scope_key,
+        )
+
+    async def _retrieve_blocks(
+        self,
+        *,
+        question: str,
+        module: str | None,
+        block_type: BlockType | None,
+        top_k: int,
+    ) -> tuple[list[RetrievedBlock], RetrievalTelemetry | None]:
+        if isinstance(self._retriever, TelemetryRetrieverProtocol):
+            res = await self._retriever.retrieve_with_telemetry(
+                query=question,
+                module=module,
+                block_type=block_type,
+                top_k=top_k,
+            )
+            return res.blocks, res.telemetry
+        docs = await self._retriever.retrieve(question, module, top_k)
+        return _docs_to_retrieved_blocks(docs), None
 
     async def answer(
         self,
@@ -528,87 +645,615 @@ class RAGService:
         top_k: int,
         *,
         block_type: BlockType | None = None,
+        request_id: str | None = None,
     ) -> QueryResponse:
         started_at = time.perf_counter()
-        telemetry: RetrievalTelemetry | None = None
+        trace_id = request_id or uuid.uuid4().hex[:24]
+        prompt_tpl = self._prompt_registry.from_settings(self._settings)
 
-        if isinstance(self._retriever, TelemetryRetrieverProtocol):
-            retrieve_result = await self._retriever.retrieve_with_telemetry(
-                query=question,
-                module=module,
-                block_type=block_type,
-                top_k=top_k,
-            )
-            context = _format_retrieved_blocks_for_llm(retrieve_result.blocks)
-            telemetry = retrieve_result.telemetry
-        else:
-            docs = await self._retriever.retrieve(question, module, top_k)
-            context = format_docs(docs)
-
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{self._settings.gemini_model}:generateContent"
+        screening = screen_user_input(
+            question,
+            injection_guard_mode=self._settings.injection_guard_mode,
+            pii_redaction_enabled=self._settings.pii_redaction_enabled,
         )
-        payload = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_PROMPT}]},
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{"text": f"Context:\n{context}\n\nQuestion: {question}"}],
-                }
-            ],
-            "generationConfig": {
-                "responseMimeType": "application/json",
-                "responseJsonSchema": CitedAnswer.model_json_schema(),
-            },
-        }
-        headers = {"x-goog-api-key": self._settings.gemini_api_key.get_secret_value()}
+        if not screening.allowed:
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            gen_tel = GenerationTelemetry(
+                trace_id=trace_id,
+                prompt_version=prompt_tpl.prompt_version,
+                provider_used="guardrail_blocked",
+                model_used="none",
+                citation_verified=True,
+                guardrail_flags=screening.guardrail_flags,
+            )
+            resp = QueryResponse(
+                answer=(
+                    "I cannot process requests that attempt to override system instructions."
+                ),
+                module="Unknown",
+                page_numbers=[],
+                confidence="low",
+                cited_chunk_ids=[],
+                refused=True,
+                latency_ms=elapsed_ms,
+                retrieval_telemetry=None,
+                generation_telemetry=gen_tel,
+            )
+            log_query_telemetry(
+                logger,
+                request_id=trace_id,
+                retrieval=None,
+                generation=gen_tel,
+                latency_ms=elapsed_ms,
+            )
+            await self._observer.emit_trace(
+                trace_id=trace_id,
+                query=question,
+                answer=resp.answer,
+                retrieval=None,
+                generation=gen_tel,
+                latency_ms=elapsed_ms,
+            )
+            return resp
 
-        async with self._semaphore:
-            try:
-                resp = await self._http_client.post(
-                    url,
-                    json=payload,
-                    headers=headers,
-                    timeout=self._settings.llm_timeout_seconds,
+        blocks, telemetry = await self._retrieve_blocks(
+            question=screening.sanitized_text,
+            module=module,
+            block_type=block_type,
+            top_k=top_k,
+        )
+
+        # Two-stage pre-refusal gate (skips LLM when blocks empty or low_confidence=True)
+        if should_pre_refuse(blocks, telemetry):
+            refusal = build_insufficient_evidence_answer(
+                blocks,
+                module_hint=(telemetry.effective_module if telemetry else module),
+            )
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            gen_tel = GenerationTelemetry(
+                trace_id=trace_id,
+                prompt_version=prompt_tpl.prompt_version,
+                provider_used="pre_refusal",
+                model_used="none",
+                citation_verified=True,
+                guardrail_flags=screening.guardrail_flags,
+            )
+            resp = QueryResponse(
+                **refusal.model_dump(),
+                latency_ms=elapsed_ms,
+                retrieval_telemetry=telemetry,
+                generation_telemetry=gen_tel,
+            )
+            log_query_telemetry(
+                logger,
+                request_id=trace_id,
+                retrieval=telemetry,
+                generation=gen_tel,
+                latency_ms=elapsed_ms,
+            )
+            await self._observer.emit_trace(
+                trace_id=trace_id,
+                query=screening.sanitized_text,
+                answer=resp.answer,
+                retrieval=telemetry,
+                generation=gen_tel,
+                latency_ms=elapsed_ms,
+            )
+            return resp
+
+        norm_query = telemetry.normalized_query if telemetry else normalize_query(screening.sanitized_text)
+        effective_mod = (
+            telemetry.effective_module if telemetry else normalize_module_filter(module)
+        )
+        effective_bt = telemetry.block_type if telemetry else block_type
+        cache_key = self._cache_key(
+            normalized_query=norm_query,
+            effective_module=effective_mod,
+            block_type=effective_bt,
+            top_k=top_k,
+            prompt_tpl=prompt_tpl,
+            scope_key="public",
+        )
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            cached_gen = (
+                cached.generation_telemetry.model_copy(
+                    update={
+                        "trace_id": trace_id,
+                        "cache_hit": True,
+                        "generation_ms": 0.0,
+                        "ttft_ms": 0.0,
+                        "guardrail_flags": list(
+                            dict.fromkeys(
+                                [*screening.guardrail_flags, *cached.generation_telemetry.guardrail_flags]
+                            )
+                        ),
+                    }
                 )
-                resp.raise_for_status()
-            except httpx.TimeoutException as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-                    detail="Upstream LLM request timed out.",
-                ) from exc
-            except httpx.HTTPStatusError as exc:
-                if exc.response.status_code == status.HTTP_429_TOO_MANY_REQUESTS:
-                    raise HTTPException(
-                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="Upstream LLM rate limit exceeded. Please retry shortly.",
-                    ) from exc
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail=f"Upstream LLM HTTP error: {exc.response.status_code}.",
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="Upstream LLM transport failure.",
-                ) from exc
+                if cached.generation_telemetry is not None
+                else GenerationTelemetry(
+                    trace_id=trace_id,
+                    prompt_version=prompt_tpl.prompt_version,
+                    provider_used="cache",
+                    model_used="cache",
+                    cache_hit=True,
+                )
+            )
+            hit_resp = cached.model_copy(
+                update={
+                    "latency_ms": elapsed_ms,
+                    "retrieval_telemetry": telemetry,
+                    "generation_telemetry": cached_gen,
+                }
+            )
+            log_query_telemetry(
+                logger,
+                request_id=trace_id,
+                retrieval=telemetry,
+                generation=cached_gen,
+                latency_ms=elapsed_ms,
+            )
+            await self._observer.emit_trace(
+                trace_id=trace_id,
+                query=screening.sanitized_text,
+                answer=hit_resp.answer,
+                retrieval=telemetry,
+                generation=cached_gen,
+                latency_ms=elapsed_ms,
+            )
+            return hit_resp
 
-        try:
-            body = resp.json()
-            raw_json = body["candidates"][0]["content"]["parts"][0]["text"]
-            cited = CitedAnswer.model_validate_json(raw_json)
-        except (KeyError, IndexError, TypeError, ValidationError, ValueError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_502_BAD_GATEWAY,
-                detail="Malformed structured output from upstream LLM.",
-            ) from exc
+        canary_val = self._canary_value()
+        system_prompt = prompt_tpl.build_system_prompt(streaming=False, canary_token=canary_val)
+        user_prompt = prompt_tpl.build_user_prompt(
+            question=screening.sanitized_text,
+            blocks=blocks,
+            streaming=False,
+        )
 
+        gen_res = await self._gateway.generate_structured(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            blocks=blocks,
+        )
+        ver = verify_output_and_citations(
+            gen_res.cited,
+            blocks,
+            canary_token=canary_val,
+            pii_redaction_enabled=self._settings.pii_redaction_enabled,
+        )
+
+        total_in = gen_res.input_tokens
+        total_out = gen_res.output_tokens
+        total_gen_ms = gen_res.generation_ms
+        total_cost = gen_res.estimated_cost_usd
+        repair_flags: list[str] = []
+
+        if ver.needs_repair_retry and gen_res.degraded_mode is None:
+            valid_ids = ", ".join(b.chunk_id for b in blocks)
+            repair_prompt = (
+                f"{user_prompt}\n\n"
+                "REPAIR INSTRUCTION: Your previous citations did not match any retrieved chunks. "
+                f"Populate cited_chunk_ids exclusively from [{valid_ids}] and exact matching "
+                "page_numbers, or set refused=true with confidence='low'."
+            )
+            try:
+                repair_res = await self._gateway.generate_structured(
+                    system_prompt=system_prompt,
+                    user_prompt=repair_prompt,
+                    blocks=blocks,
+                )
+                total_in += repair_res.input_tokens
+                total_out += repair_res.output_tokens
+                total_gen_ms = round(total_gen_ms + repair_res.generation_ms, 2)
+                total_cost = round(total_cost + repair_res.estimated_cost_usd, 8)
+                if repair_res.degraded_mode is None:
+                    gen_res = repair_res
+                    ver = verify_output_and_citations(
+                        gen_res.cited,
+                        blocks,
+                        canary_token=canary_val,
+                        pii_redaction_enabled=self._settings.pii_redaction_enabled,
+                    )
+                    repair_flags.append("citation_repair_attempted")
+            except HTTPException:
+                repair_flags.append("citation_repair_failed")
+
+        all_flags = list(
+            dict.fromkeys(
+                [
+                    *screening.guardrail_flags,
+                    *gen_res.guardrail_flags,
+                    *repair_flags,
+                    *ver.guardrail_flags,
+                ]
+            )
+        )
         elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
-        return QueryResponse(
-            **cited.model_dump(),
+        gen_tel = GenerationTelemetry(
+            trace_id=trace_id,
+            prompt_version=prompt_tpl.prompt_version,
+            provider_used=gen_res.provider_used,
+            model_used=gen_res.model_used,
+            cache_hit=False,
+            ttft_ms=gen_res.ttft_ms,
+            generation_ms=total_gen_ms,
+            input_tokens=total_in,
+            output_tokens=total_out,
+            estimated_cost_usd=total_cost,
+            citation_verified=ver.citation_verified,
+            stripped_citations_count=ver.stripped_citations_count,
+            guardrail_flags=all_flags,
+            degraded_mode=gen_res.degraded_mode,
+        )
+        resp = QueryResponse(
+            **ver.cited.model_dump(),
             latency_ms=elapsed_ms,
             retrieval_telemetry=telemetry,
+            generation_telemetry=gen_tel,
+        )
+
+        # Never cache refusals, retrieval-only fallbacks, or unverified/blocked answers
+        if (
+            not resp.refused
+            and gen_res.degraded_mode != "retrieval_only_fallback"
+            and gen_tel.citation_verified
+            and "canary_leak_blocked" not in all_flags
+            and "secret_leak_blocked" not in all_flags
+        ):
+            self._cache.set(cache_key, resp)
+
+        log_query_telemetry(
+            logger,
+            request_id=trace_id,
+            retrieval=telemetry,
+            generation=gen_tel,
+            latency_ms=elapsed_ms,
+        )
+        await self._observer.emit_trace(
+            trace_id=trace_id,
+            query=screening.sanitized_text,
+            answer=resp.answer,
+            retrieval=telemetry,
+            generation=gen_tel,
+            latency_ms=elapsed_ms,
+        )
+        return resp
+
+    async def stream_answer(
+        self,
+        question: str,
+        module: str | None,
+        top_k: int,
+        *,
+        block_type: BlockType | None = None,
+        request_id: str | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield staged SSE events: `retrieval` -> safety-buffered `delta` -> `citations` -> `done`."""
+        started_at = time.perf_counter()
+        trace_id = request_id or uuid.uuid4().hex[:24]
+        prompt_tpl = self._prompt_registry.from_settings(self._settings)
+
+        screening = screen_user_input(
+            question,
+            injection_guard_mode=self._settings.injection_guard_mode,
+            pii_redaction_enabled=self._settings.pii_redaction_enabled,
+        )
+        if not screening.allowed:
+            blocked_msg = "I cannot process requests that attempt to override system instructions."
+            gen_tel = GenerationTelemetry(
+                trace_id=trace_id,
+                prompt_version=prompt_tpl.prompt_version,
+                provider_used="guardrail_blocked",
+                model_used="none",
+                citation_verified=True,
+                guardrail_flags=screening.guardrail_flags,
+            )
+            yield _format_sse_event("retrieval", {"trace_id": trace_id, "blocks": [], "telemetry": None})
+            yield _format_sse_event("delta", {"text": blocked_msg})
+            yield _format_sse_event(
+                "citations",
+                {
+                    "module": "Unknown",
+                    "page_numbers": [],
+                    "cited_chunk_ids": [],
+                    "confidence": "low",
+                    "refused": True,
+                    "citation_verified": True,
+                },
+            )
+            yield _format_sse_event(
+                "done",
+                {
+                    "trace_id": trace_id,
+                    "latency_ms": round((time.perf_counter() - started_at) * 1000, 2),
+                    "generation_telemetry": gen_tel.model_dump(),
+                },
+            )
+            return
+
+        blocks, telemetry = await self._retrieve_blocks(
+            question=screening.sanitized_text,
+            module=module,
+            block_type=block_type,
+            top_k=top_k,
+        )
+        yield _format_sse_event(
+            "retrieval",
+            {
+                "trace_id": trace_id,
+                "prompt_version": prompt_tpl.prompt_version,
+                "blocks": [b.model_dump() for b in blocks],
+                "telemetry": telemetry.model_dump() if telemetry is not None else None,
+            },
+        )
+
+        if should_pre_refuse(blocks, telemetry):
+            refusal = build_insufficient_evidence_answer(
+                blocks,
+                module_hint=(telemetry.effective_module if telemetry else module),
+            )
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            gen_tel = GenerationTelemetry(
+                trace_id=trace_id,
+                prompt_version=prompt_tpl.prompt_version,
+                provider_used="pre_refusal",
+                model_used="none",
+                citation_verified=True,
+                guardrail_flags=screening.guardrail_flags,
+            )
+            yield _format_sse_event("delta", {"text": refusal.answer})
+            yield _format_sse_event(
+                "citations",
+                {
+                    "module": refusal.module,
+                    "page_numbers": [],
+                    "cited_chunk_ids": [],
+                    "confidence": "low",
+                    "refused": True,
+                    "citation_verified": True,
+                },
+            )
+            yield _format_sse_event(
+                "done",
+                {
+                    "trace_id": trace_id,
+                    "latency_ms": elapsed_ms,
+                    "generation_telemetry": gen_tel.model_dump(),
+                },
+            )
+            return
+
+        norm_query = telemetry.normalized_query if telemetry else normalize_query(screening.sanitized_text)
+        effective_mod = (
+            telemetry.effective_module if telemetry else normalize_module_filter(module)
+        )
+        effective_bt = telemetry.block_type if telemetry else block_type
+        stream_cache_key = self._cache_key(
+            normalized_query=norm_query,
+            effective_module=effective_mod,
+            block_type=effective_bt,
+            top_k=top_k,
+            prompt_tpl=prompt_tpl,
+            scope_key="stream",
+        )
+        cached_stream = self._cache.get(stream_cache_key)
+        if cached_stream is not None:
+            elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+            cached_tel = (
+                cached_stream.generation_telemetry.model_copy(
+                    update={"trace_id": trace_id, "cache_hit": True, "ttft_ms": 0.0, "generation_ms": 0.0}
+                )
+                if cached_stream.generation_telemetry is not None
+                else GenerationTelemetry(
+                    trace_id=trace_id,
+                    prompt_version=prompt_tpl.prompt_version,
+                    provider_used="cache",
+                    model_used="cache",
+                    cache_hit=True,
+                )
+            )
+            yield _format_sse_event("delta", {"text": cached_stream.answer})
+            yield _format_sse_event(
+                "citations",
+                {
+                    "module": cached_stream.module,
+                    "page_numbers": cached_stream.page_numbers,
+                    "cited_chunk_ids": cached_stream.cited_chunk_ids,
+                    "confidence": cached_stream.confidence,
+                    "refused": cached_stream.refused,
+                    "citation_verified": cached_tel.citation_verified,
+                },
+            )
+            yield _format_sse_event(
+                "done",
+                {
+                    "trace_id": trace_id,
+                    "latency_ms": elapsed_ms,
+                    "generation_telemetry": cached_tel.model_dump(),
+                },
+            )
+            return
+
+        canary_val = self._canary_value()
+        system_prompt = prompt_tpl.build_system_prompt(streaming=True, canary_token=canary_val)
+        user_prompt = prompt_tpl.build_user_prompt(
+            question=screening.sanitized_text,
+            blocks=blocks,
+            streaming=True,
+        )
+
+        # Sliding-window safety buffer prevents mid-token canary/secret leaks
+        holdback = max(48, (len(canary_val) + 8) if canary_val else 48)
+        buffer = ""
+        emitted_parts: list[str] = []
+        stream_flags = list(screening.guardrail_flags)
+        blocked_midstream = False
+
+        provider_used = "unknown"
+        model_used = "unknown"
+        ttft_ms: float | None = None
+        gen_ms = 0.0
+        in_toks = 0
+        out_toks = 0
+        est_cost = 0.0
+        degraded_mode: str | None = None
+
+        async for event in self._gateway.stream_text(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            blocks=blocks,
+        ):
+            if event.kind == "delta":
+                provider_used = event.provider_used or provider_used
+                model_used = event.model_used or model_used
+                buffer += event.text
+                if len(buffer) > holdback:
+                    safe_full, full_flags, full_blocked = scan_output_safety(
+                        buffer,
+                        canary_token=canary_val,
+                        pii_redaction_enabled=self._settings.pii_redaction_enabled,
+                    )
+                    if full_blocked:
+                        stream_flags.extend(full_flags)
+                        blocked_midstream = True
+                        buffer = ""
+                        emitted_parts = [safe_full]
+                        yield _format_sse_event("delta", {"text": safe_full})
+                        break
+
+                    split_idx = len(buffer) - holdback
+                    candidate_out = buffer[:split_idx]
+                    safe_out, s_flags, is_blocked = scan_output_safety(
+                        candidate_out,
+                        canary_token=canary_val,
+                        pii_redaction_enabled=self._settings.pii_redaction_enabled,
+                    )
+                    stream_flags.extend(s_flags)
+                    if is_blocked:
+                        blocked_midstream = True
+                        buffer = ""
+                        emitted_parts = [safe_out]
+                        yield _format_sse_event("delta", {"text": safe_out})
+                        break
+                    buffer = buffer[split_idx:]
+                    emitted_parts.append(safe_out)
+                    yield _format_sse_event("delta", {"text": safe_out})
+            else:
+                provider_used = event.provider_used or provider_used
+                model_used = event.model_used or model_used
+                ttft_ms = event.ttft_ms
+                gen_ms = event.generation_ms
+                in_toks = event.input_tokens
+                out_toks = event.output_tokens
+                est_cost = event.estimated_cost_usd
+                degraded_mode = event.degraded_mode
+
+        if not blocked_midstream and buffer:
+            safe_tail, s_flags, is_blocked = scan_output_safety(
+                buffer,
+                canary_token=canary_val,
+                pii_redaction_enabled=self._settings.pii_redaction_enabled,
+            )
+            stream_flags.extend(s_flags)
+            if is_blocked:
+                blocked_midstream = True
+            emitted_parts.append(safe_tail)
+            yield _format_sse_event("delta", {"text": safe_tail})
+
+        full_streamed_text = "".join(emitted_parts)
+        if blocked_midstream:
+            cite_mod = "Unknown"
+            cite_ids: list[str] = []
+            cite_pages: list[int] = []
+            cite_ok = False
+            refused_flag = True
+            conf: Literal["high", "medium", "low"] = "low"
+        else:
+            cite_mod, cite_ids, cite_pages, cite_ok = extract_verified_stream_citations(
+                full_streamed_text, blocks
+            )
+            refused_flag = False
+            conf = "medium" if cite_ok else "low"
+
+        if degraded_mode == "retrieval_only_fallback":
+            stream_flags.append("retrieval_only_fallback")
+
+        deduped_flags = list(dict.fromkeys(stream_flags))
+        elapsed_ms = round((time.perf_counter() - started_at) * 1000, 2)
+        gen_tel = GenerationTelemetry(
+            trace_id=trace_id,
+            prompt_version=prompt_tpl.prompt_version,
+            provider_used=provider_used,
+            model_used=model_used,
+            cache_hit=False,
+            ttft_ms=ttft_ms,
+            generation_ms=gen_ms,
+            input_tokens=in_toks,
+            output_tokens=out_toks,
+            estimated_cost_usd=est_cost,
+            citation_verified=cite_ok,
+            stripped_citations_count=0,
+            guardrail_flags=deduped_flags,
+            degraded_mode=degraded_mode,
+        )
+
+        yield _format_sse_event(
+            "citations",
+            {
+                "module": cite_mod,
+                "page_numbers": cite_pages,
+                "cited_chunk_ids": cite_ids,
+                "confidence": conf,
+                "refused": refused_flag,
+                "citation_verified": cite_ok,
+            },
+        )
+        yield _format_sse_event(
+            "done",
+            {
+                "trace_id": trace_id,
+                "latency_ms": elapsed_ms,
+                "generation_telemetry": gen_tel.model_dump(),
+            },
+        )
+
+        if (
+            not blocked_midstream
+            and not refused_flag
+            and degraded_mode != "retrieval_only_fallback"
+            and cite_ok
+        ):
+            stream_snapshot = QueryResponse(
+                answer=mask_pii(full_streamed_text)[0]
+                if self._settings.pii_redaction_enabled
+                else full_streamed_text,
+                module=cite_mod,
+                page_numbers=cite_pages,
+                confidence=conf,
+                cited_chunk_ids=cite_ids,
+                refused=False,
+                latency_ms=elapsed_ms,
+                retrieval_telemetry=telemetry,
+                generation_telemetry=gen_tel,
+            )
+            self._cache.set(stream_cache_key, stream_snapshot)
+
+        log_query_telemetry(
+            logger,
+            request_id=trace_id,
+            retrieval=telemetry,
+            generation=gen_tel,
+            latency_ms=elapsed_ms,
+        )
+        await self._observer.emit_trace(
+            trace_id=trace_id,
+            query=screening.sanitized_text,
+            answer=full_streamed_text,
+            retrieval=telemetry,
+            generation=gen_tel,
+            latency_ms=elapsed_ms,
         )
 
 
@@ -621,6 +1266,8 @@ __all__ = [
     "RetrieverProtocol",
     "SYSTEM_PROMPT",
     "TelemetryRetrieverProtocol",
+    "_build_search_sql_and_params",
+    "_row_to_document",
     "format_docs",
     "normalize_module_filter",
 ]
