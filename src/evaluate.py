@@ -10,7 +10,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from api.config import Settings, get_settings
-from api.rag_service import PostgresRetriever, RAGService
+from api.rag_service import PostgresRetriever, RAGService, TelemetryRetrieverProtocol
 from api.schemas import RetrievedBlock
 from src.embeddings import GeminiEmbeddingClient
 from src.eval_metrics import (
@@ -20,11 +20,13 @@ from src.eval_metrics import (
     GateReport,
     KappaReport,
     RegressionThresholds,
+    RetrievalAblationReport,
     SliceMetrics,
     aggregate_slice,
     check_regression_gates,
     citation_ownership_ok,
     citation_page_accuracy,
+    compute_ablation_delta,
     compute_cohens_kappa,
     context_precision,
     is_adversarial_pass,
@@ -439,6 +441,109 @@ async def run_live_evaluation(
     )
 
 
+async def run_ablation_from_retrievers(
+    cases: Sequence[EvalCase],
+    dense_retriever: TelemetryRetrieverProtocol,
+    hybrid_retriever: TelemetryRetrieverProtocol,
+    *,
+    k: int = 5,
+) -> RetrievalAblationReport:
+    """Run dense-only vs. hybrid RRF retrieval ablation ($0 LLM cost) over answerable cases."""
+    answerable = [c for c in cases if c.is_answerable]
+    dense_obs: list[tuple[EvalCase, Sequence[RetrievedBlock], float]] = []
+    hybrid_obs: list[tuple[EvalCase, Sequence[RetrievedBlock], float]] = []
+
+    for idx, case in enumerate(answerable, start=1):
+        print(f"[{idx:02d}/{len(answerable):02d}] Ablation {case.id}: {case.question}")
+        dense_res = await dense_retriever.retrieve_with_telemetry(
+            query=case.question,
+            module=case.filter_module,
+            top_k=k,
+        )
+        hybrid_res = await hybrid_retriever.retrieve_with_telemetry(
+            query=case.question,
+            module=case.filter_module,
+            top_k=k,
+        )
+        dense_obs.append((case, dense_res.blocks, dense_res.telemetry.db_ms))
+        hybrid_obs.append((case, hybrid_res.blocks, hybrid_res.telemetry.db_ms))
+
+    return compute_ablation_delta(dense_obs, hybrid_obs, k=k)
+
+
+async def run_retrieval_ablation(
+    *,
+    dataset_path: Path = DEFAULT_DATASET_PATH,
+    k: int = 5,
+    category: EvalCategory | None = None,
+    max_samples: int | None = None,
+) -> RetrievalAblationReport:
+    """Evaluate dense-only vs. hybrid RRF retrieval on live Postgres ($0 LLM cost)."""
+    cases = [
+        c
+        for c in load_eval_cases(dataset_path, category=category, max_samples=max_samples)
+        if c.is_answerable
+    ]
+    settings = get_settings()
+    dense_settings = settings.model_copy(
+        update={"rrf_lexical_weight": 0.0, "rrf_relaxed_lexical_weight": 0.0}
+    )
+
+    http_client = httpx.AsyncClient()
+    pool = create_async_pool(settings=settings)
+    embedder = GeminiEmbeddingClient(settings=settings)
+    reranker = build_reranker(settings=settings, http_client=http_client)
+
+    dense_retriever = PostgresRetriever(
+        pool=pool,
+        embedder=embedder,
+        settings=dense_settings,
+        reranker=reranker,
+    )
+    hybrid_retriever = PostgresRetriever(
+        pool=pool,
+        embedder=embedder,
+        settings=settings,
+        reranker=reranker,
+    )
+
+    await pool.open(wait=True)
+    try:
+        await dense_retriever.verify_startup()
+        await hybrid_retriever.verify_startup()
+        return await run_ablation_from_retrievers(
+            cases,
+            dense_retriever,
+            hybrid_retriever,
+            k=k,
+        )
+    finally:
+        await http_client.aclose()
+        await pool.close()
+
+
+def _print_ablation_summary(report: RetrievalAblationReport) -> None:
+    d = report.dense_only
+    h = report.hybrid_rrf
+    print(f"\n=== Stage 4 Dense-Only vs Hybrid RRF Ablation (k={report.k}, cases={report.case_count}) ===")
+    print(
+        f"Dense-Only : Recall@{report.k}={d.recall_at_k:.1%} | MRR={d.mrr:.3f} | "
+        f"Precision={d.context_precision:.3f} | db p50/p95={d.p50_db_ms:.1f}/{d.p95_db_ms:.1f}ms"
+    )
+    print(
+        f"Hybrid RRF : Recall@{report.k}={h.recall_at_k:.1%} | MRR={h.mrr:.3f} | "
+        f"Precision={h.context_precision:.3f} | db p50/p95={h.p50_db_ms:.1f}/{h.p95_db_ms:.1f}ms"
+    )
+    print(
+        f"Deltas     : Recall={report.recall_delta:+.4f} | MRR={report.mrr_delta:+.4f} | "
+        f"Precision={report.context_precision_delta:+.4f}"
+    )
+    print(
+        f"Outcomes   : hybrid_wins={len(report.hybrid_wins)} {report.hybrid_wins} | "
+        f"dense_wins={len(report.dense_wins)} {report.dense_wins} | ties={report.ties}"
+    )
+
+
 def run_evaluation(
     dataset_path: Path = DEFAULT_DATASET_PATH,
     k: int = 5,
@@ -513,7 +618,7 @@ def _print_report_summary(report: EvalReport) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run Stage 5 split RAG evaluation & gating.")
-    parser.add_argument("--mode", choices=["offline", "live"], default="offline")
+    parser.add_argument("--mode", choices=["offline", "live", "ablation"], default="offline")
     parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET_PATH)
     parser.add_argument("--k", type=int, default=5)
     parser.add_argument(
@@ -532,6 +637,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--calibrate-human", type=Path, default=None)
     parser.add_argument("--fail-on-regression", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.mode == "ablation":
+        ablation = asyncio.run(
+            run_retrieval_ablation(
+                dataset_path=args.dataset,
+                k=int(args.k),
+                category=args.category,
+                max_samples=args.max_samples,
+            )
+        )
+        if args.output is not None:
+            args.output.write_text(ablation.model_dump_json(indent=2), encoding="utf-8")
+        _print_ablation_summary(ablation)
+        return 0
 
     out_path = args.output
     if out_path is None and args.mode == "live":

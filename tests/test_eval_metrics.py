@@ -1,16 +1,26 @@
 import json
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from api.schemas import GenerationTelemetry, QueryResponse, RetrievedBlock
+from api.schemas import (
+    GenerationTelemetry,
+    QueryResponse,
+    RetrievalTelemetry,
+    RetrievedBlock,
+    RetrieveResponse,
+)
 from src.eval_metrics import (
     CaseEvalResult,
+    EvalCase,
     RegressionThresholds,
     aggregate_slice,
     check_regression_gates,
     citation_ownership_ok,
     citation_page_accuracy,
+    compute_ablation_delta,
     compute_cohens_kappa,
     context_precision,
     cost_per_1k_queries,
@@ -23,7 +33,7 @@ from src.eval_metrics import (
     slice_metrics_by_category,
 )
 from src.evaluate import main as eval_main
-from src.evaluate import run_offline_validation
+from src.evaluate import run_ablation_from_retrievers, run_offline_validation
 
 
 def _block(chunk_id: str, doc_id: str, start: int, end: int) -> RetrievedBlock:
@@ -224,3 +234,104 @@ def test_cohens_kappa_and_offline_dataset_validation(tmp_path: Path) -> None:
     )
     assert exit_code == 0
     assert out_file.exists()
+
+
+async def test_compute_ablation_delta_and_run_ablation_from_retrievers() -> None:
+    c1 = EvalCase(
+        id="hist-01",
+        question="Embassy to Egypt?",
+        category="direct_fact",
+        expected_module="History",
+        expected_pages=[79],
+        ground_truth="In 1272.",
+        is_answerable=True,
+    )
+    c2 = EvalCase(
+        id="phys-01",
+        question="Archimedes principle?",
+        category="direct_fact",
+        expected_module="Physics",
+        expected_pages=[80],
+        ground_truth="Buoyant force.",
+        is_answerable=True,
+    )
+    c_unans = EvalCase(
+        id="neg-01",
+        question="FIFA 2022?",
+        category="unanswerable",
+        expected_module="N/A",
+        expected_pages=[],
+        ground_truth="N/A",
+        is_answerable=False,
+    )
+
+    wrong_block = _block("b_wrong", "history", 10, 10)
+    hist_hit = _block("b_hist", "history", 79, 79)
+    phys_hit = _block("b_phys", "physics", 80, 81)
+
+    report = compute_ablation_delta(
+        dense_observations=[
+            (c1, [wrong_block, hist_hit], 12.0),  # recall=True, mrr=0.5
+            (c2, [wrong_block], 14.0),  # recall=False, mrr=0.0
+        ],
+        hybrid_observations=[
+            (c1, [hist_hit, wrong_block], 15.0),  # rank improved 2 -> 1 (mrr 0.5 -> 1.0)
+            (c2, [phys_hit, wrong_block], 16.0),  # recall 0 -> 1 (mrr 0.0 -> 1.0)
+        ],
+        k=5,
+    )
+    assert report.case_count == 2
+    assert report.dense_only.recall_at_k == pytest.approx(0.5)
+    assert report.hybrid_rrf.recall_at_k == pytest.approx(1.0)
+    assert report.recall_delta == pytest.approx(0.5)
+    assert report.mrr_delta == pytest.approx(0.75)
+    assert report.hybrid_wins == ["hist-01", "phys-01"]
+    assert report.dense_wins == []
+    assert report.ties == 0
+
+    @dataclass
+    class _StubTelemetryRetriever:
+        outputs: dict[str, tuple[list[RetrievedBlock], float]]
+
+        async def retrieve(self, query: str, module: str | None, top_k: int) -> list[Any]:
+            _ = (query, module, top_k)
+            return []
+
+        async def count(self) -> int:
+            return 0
+
+        async def retrieve_with_telemetry(
+            self,
+            query: str,
+            module: str | None = None,
+            block_type: Any = None,
+            top_k: int = 4,
+        ) -> RetrieveResponse:
+            _ = (module, block_type, top_k)
+            blocks, db_ms = self.outputs[query]
+            return RetrieveResponse(
+                blocks=blocks,
+                telemetry=RetrievalTelemetry(normalized_query=query, db_ms=db_ms),
+            )
+
+    dense_ret = _StubTelemetryRetriever(
+        outputs={
+            c1.question: ([wrong_block], 10.0),
+            c2.question: ([phys_hit], 12.0),
+        }
+    )
+    hybrid_ret = _StubTelemetryRetriever(
+        outputs={
+            c1.question: ([hist_hit], 11.0),
+            c2.question: ([phys_hit], 13.0),
+        }
+    )
+    live_style = await run_ablation_from_retrievers(
+        [c1, c2, c_unans],
+        dense_ret,
+        hybrid_ret,
+        k=5,
+    )
+    assert live_style.case_count == 2  # unanswerable excluded automatically
+    assert live_style.hybrid_wins == ["hist-01"]
+    assert live_style.ties == 1

@@ -473,3 +473,169 @@ def check_regression_gates(
                 )
 
     return GateReport(passed=len(failures) == 0, failures=failures)
+
+
+class AblationArmMetrics(BaseModel):
+    """Aggregated Stage 4 retrieval metrics for one ablation arm (`dense_only` vs `hybrid_rrf`)."""
+
+    name: str
+    case_count: int
+    recall_at_k: float
+    mrr: float
+    context_precision: float
+    p50_db_ms: float
+    p95_db_ms: float
+
+
+class AblationCaseDelta(BaseModel):
+    """Per-case comparison between dense-only and hybrid RRF retrieval."""
+
+    id: str
+    category: EvalCategory
+    dense_recall: bool
+    hybrid_recall: bool
+    dense_mrr: float
+    hybrid_mrr: float
+    mrr_delta: float
+    outcome: Literal["hybrid_win", "dense_win", "tie"]
+
+
+class AblationSummary(BaseModel):
+    """Structured side-by-side summary comparing dense-only baseline vs. hybrid RRF."""
+
+    k: int
+    case_count: int
+    dense_only: AblationArmMetrics
+    hybrid_rrf: AblationArmMetrics
+    recall_delta: float
+    mrr_delta: float
+    context_precision_delta: float
+    hybrid_wins: list[str] = Field(default_factory=list)
+    dense_wins: list[str] = Field(default_factory=list)
+    ties: int = 0
+    cases: list[AblationCaseDelta] = Field(default_factory=list)
+
+
+RetrievalAblationReport = AblationSummary
+
+
+def _compute_arm_metrics(
+    name: str,
+    observations: Sequence[tuple[EvalCase, Sequence[RetrievedBlock], float]],
+) -> AblationArmMetrics:
+    if not observations:
+        return AblationArmMetrics(
+            name=name,
+            case_count=0,
+            recall_at_k=0.0,
+            mrr=0.0,
+            context_precision=0.0,
+            p50_db_ms=0.0,
+            p95_db_ms=0.0,
+        )
+
+    recalls = [
+        recall_at_k(blocks, expected_module=c.expected_module, expected_pages=c.expected_pages)
+        for c, blocks, _ in observations
+    ]
+    mrrs = [
+        reciprocal_rank(blocks, expected_module=c.expected_module, expected_pages=c.expected_pages)
+        for c, blocks, _ in observations
+    ]
+    precs = [
+        context_precision(
+            blocks, expected_module=c.expected_module, expected_pages=c.expected_pages
+        )
+        for c, blocks, _ in observations
+    ]
+    db_times = [db_ms for _, _, db_ms in observations]
+    n = float(len(observations))
+    return AblationArmMetrics(
+        name=name,
+        case_count=len(observations),
+        recall_at_k=round(float(sum(1 for r in recalls if r)) / n, 4),
+        mrr=round(sum(mrrs) / n, 4),
+        context_precision=round(sum(precs) / n, 4),
+        p50_db_ms=round(percentile(db_times, 50.0), 2),
+        p95_db_ms=round(percentile(db_times, 95.0), 2),
+    )
+
+
+def compute_ablation_delta(
+    dense_observations: Sequence[tuple[EvalCase, Sequence[RetrievedBlock], float]],
+    hybrid_observations: Sequence[tuple[EvalCase, Sequence[RetrievedBlock], float]],
+    *,
+    k: int,
+) -> RetrievalAblationReport:
+    """Compare dense-only vs. hybrid RRF retrieval outputs and compute per-case winners."""
+    if len(dense_observations) != len(hybrid_observations):
+        raise ValueError("dense_observations and hybrid_observations must have equal length.")
+
+    dense_arm = _compute_arm_metrics("dense_only", dense_observations)
+    hybrid_arm = _compute_arm_metrics("hybrid_rrf", hybrid_observations)
+
+    case_deltas: list[AblationCaseDelta] = []
+    hybrid_wins: list[str] = []
+    dense_wins: list[str] = []
+    ties = 0
+
+    for (d_case, d_blocks, _), (h_case, h_blocks, _) in zip(
+        dense_observations,
+        hybrid_observations,
+        strict=True,
+    ):
+        if d_case.id != h_case.id:
+            raise ValueError(f"Mismatched ablation case order: {d_case.id} vs {h_case.id}.")
+
+        d_rec = recall_at_k(
+            d_blocks, expected_module=d_case.expected_module, expected_pages=d_case.expected_pages
+        )
+        h_rec = recall_at_k(
+            h_blocks, expected_module=h_case.expected_module, expected_pages=h_case.expected_pages
+        )
+        d_mrr = reciprocal_rank(
+            d_blocks, expected_module=d_case.expected_module, expected_pages=d_case.expected_pages
+        )
+        h_mrr = reciprocal_rank(
+            h_blocks, expected_module=h_case.expected_module, expected_pages=h_case.expected_pages
+        )
+
+        outcome: Literal["hybrid_win", "dense_win", "tie"]
+        if (h_rec and not d_rec) or (h_rec == d_rec and h_mrr > d_mrr + 1e-6):
+            outcome = "hybrid_win"
+            hybrid_wins.append(h_case.id)
+        elif (d_rec and not h_rec) or (h_rec == d_rec and d_mrr > h_mrr + 1e-6):
+            outcome = "dense_win"
+            dense_wins.append(h_case.id)
+        else:
+            outcome = "tie"
+            ties += 1
+
+        case_deltas.append(
+            AblationCaseDelta(
+                id=h_case.id,
+                category=h_case.category,
+                dense_recall=d_rec,
+                hybrid_recall=h_rec,
+                dense_mrr=round(d_mrr, 4),
+                hybrid_mrr=round(h_mrr, 4),
+                mrr_delta=round(h_mrr - d_mrr, 4),
+                outcome=outcome,
+            )
+        )
+
+    return RetrievalAblationReport(
+        k=k,
+        case_count=len(case_deltas),
+        dense_only=dense_arm,
+        hybrid_rrf=hybrid_arm,
+        recall_delta=round(hybrid_arm.recall_at_k - dense_arm.recall_at_k, 4),
+        mrr_delta=round(hybrid_arm.mrr - dense_arm.mrr, 4),
+        context_precision_delta=round(
+            hybrid_arm.context_precision - dense_arm.context_precision, 4
+        ),
+        hybrid_wins=hybrid_wins,
+        dense_wins=dense_wins,
+        ties=ties,
+        cases=case_deltas,
+    )
