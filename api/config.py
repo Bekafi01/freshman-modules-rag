@@ -58,6 +58,27 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=15.0, gt=0.0)
     max_concurrent_llm_calls: int = Field(default=10, ge=1)
 
+    # Stage 5: Runtime Generation, Multi-Provider Gateway, Guardrails, Cache & Observability
+    prompt_id: str = "tutor_qa"
+    prompt_version: str = "2.0.0"
+    canary_token: SecretStr | None = None
+    groq_api_key: SecretStr | None = None
+    groq_model: str = "llama-3.3-70b-versatile"
+    openrouter_api_key: SecretStr | None = None
+    openrouter_model: str = "meta-llama/llama-3.3-70b-instruct:free"
+    llm_max_retries: int = Field(default=2, ge=0, le=5)
+    circuit_breaker_failure_threshold: int = Field(default=3, ge=1, le=20)
+    circuit_breaker_cooldown_seconds: float = Field(default=30.0, gt=0.0, le=600.0)
+    response_cache_enabled: bool = True
+    response_cache_ttl_seconds: int = Field(default=3600, ge=0)
+    response_cache_max_entries: int = Field(default=512, ge=16)
+    rate_limit_rpm: int = Field(default=60, ge=1)
+    pii_redaction_enabled: bool = True
+    injection_guard_mode: Literal["block", "sanitize"] = "sanitize"
+    langfuse_public_key: SecretStr | None = None
+    langfuse_secret_key: SecretStr | None = None
+    langfuse_host: str = "https://cloud.langfuse.com"
+
     @model_validator(mode="before")
     @classmethod
     def _fallback_google_api_key(cls, data: Any) -> Any:
