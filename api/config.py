@@ -79,6 +79,14 @@ class Settings(BaseSettings):
     langfuse_secret_key: SecretStr | None = None
     langfuse_host: str = "https://cloud.langfuse.com"
 
+    # Stage 6: Auth, Persistent Sessions, Per-User Budgets & CORS Hardening
+    auth_required: bool = False
+    jwt_secret_key: SecretStr | None = None
+    jwt_expire_minutes: int = Field(default=1440, ge=5, le=43200)
+    user_rate_limit_rpm: int = Field(default=30, ge=1)
+    daily_user_token_limit: int = Field(default=50000, ge=100)
+    cors_allow_origins: list[str] = Field(default_factory=lambda: ["http://localhost:3000"])
+
     @model_validator(mode="before")
     @classmethod
     def _fallback_google_api_key(cls, data: Any) -> Any:
@@ -96,9 +104,22 @@ class Settings(BaseSettings):
         return value
 
     @model_validator(mode="after")
-    def _validate_pool_bounds(self) -> "Settings":
+    def _validate_pool_and_auth_bounds(self) -> "Settings":
         if self.pg_pool_max_size < self.pg_pool_min_size:
             raise ValueError("pg_pool_max_size must be >= pg_pool_min_size.")
+        if self.app_env in ("staging", "production") and "auth_required" not in self.model_fields_set:
+            self.auth_required = True
+        if self.auth_required or self.app_env in ("staging", "production"):
+            secret_val = (
+                self.jwt_secret_key.get_secret_value().strip()
+                if self.jwt_secret_key is not None
+                else ""
+            )
+            if not secret_val:
+                raise ValueError(
+                    "JWT_SECRET_KEY must be configured and non-blank when auth_required=True "
+                    "or app_env is staging/production."
+                )
         return self
 
 
@@ -158,3 +179,20 @@ def resolve_database_url(
         return secret.get_secret_value().strip()
     target_name = "DIRECT_DATABASE_URL or DATABASE_URL" if direct else "DATABASE_URL"
     raise ValueError(f"{target_name} must be configured to connect to Postgres.")
+
+
+_DEV_JWT_FALLBACK_SECRET = "dev-insecure-jwt-secret-change-in-production"
+
+
+def resolve_jwt_secret(settings: Settings) -> str:
+    """Resolve JWT HS256 signing secret, allowing deterministic dev fallback only when safe."""
+    if settings.jwt_secret_key is not None:
+        secret_val = settings.jwt_secret_key.get_secret_value().strip()
+        if secret_val:
+            return secret_val
+    if settings.auth_required or settings.app_env in ("staging", "production"):
+        raise ValueError(
+            "JWT_SECRET_KEY must be configured and non-blank when auth_required=True "
+            "or app_env is staging/production."
+        )
+    return _DEV_JWT_FALLBACK_SECRET

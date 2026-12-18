@@ -127,9 +127,22 @@ class PromptTemplate:
         question: str,
         blocks: Sequence[RetrievedBlock],
         streaming: bool = False,
+        chat_history: Sequence[tuple[str, str]] | None = None,
     ) -> str:
         context_xml = format_context_xml(blocks)
         safe_question = _escape_context_xml_tags(question.strip())
+        history_lines: list[str] = []
+        for role, msg in chat_history or ():
+            clean_msg = _escape_context_xml_tags(msg.strip())
+            if clean_msg:
+                history_lines.append(f"{role.upper()}: {clean_msg}")
+        history_section = (
+            "<conversation_history>\n"
+            + "\n".join(history_lines)
+            + "\n</conversation_history>\n\n"
+            if history_lines
+            else ""
+        )
         mode_note = (
             "Write concise Markdown prose with inline [chunk_id=...] citations."
             if streaming
@@ -138,6 +151,7 @@ class PromptTemplate:
         return (
             f"{context_xml}\n\n"
             f"{self.sandwich_reminder} {mode_note}\n\n"
+            f"{history_section}"
             f"<user_question>\n{safe_question}\n</user_question>"
         )
 

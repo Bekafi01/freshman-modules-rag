@@ -16,7 +16,7 @@
 ### Explicit Non-Goals
 - No open-web search or parametric general-knowledge answering beyond ingested textbooks.
 - No local GPU/CPU cross-encoder inference inside the API container.
-- No persistent distributed Redis/Celery infrastructure in v1 (bounded in-memory TTL/LRU + Neon Postgres feedback table suffice for single-instance deployment).
+- No persistent distributed Redis/Celery infrastructure in v1 (bounded in-memory TTL/LRU + Neon Postgres session/feedback tables suffice for single-instance deployment).
 
 ---
 
@@ -24,21 +24,23 @@
 
 ```mermaid
 flowchart TD
-    Ingest["Stage 1-3 Offline Sync<br/>PyMuPDF + Vision -> 678 Chunks -> L2 Gemini Embeddings -> Neon pgvector"] --> DB[("Neon Postgres<br/>chunks (HNSW + GIN)<br/>index_state / query_feedback")]
+    Ingest["Stage 1-3 Offline Sync<br/>PyMuPDF + Vision -> 678 Chunks -> L2 Gemini Embeddings -> Neon pgvector"] --> DB[("Neon Postgres<br/>chunks (HNSW + GIN + ACLs)<br/>users / chat_sessions / user_token_usage")]
 
-    Req["Client POST /query or /query/stream"] --> RL["X-Request-ID + Per-IP TokenBucket (429)"]
-    RL --> InGuard["Stage 5 Input Guardrail<br/>screen_user_input (injection sanitize/block + PII scrub)"]
-    InGuard --> PreRet["Stage 4 Pre-Retrieval<br/>normalize_query + alias module routing + OR tsquery"]
-    PreRet --> Retrieve["Stage 4 Single-CTE Postgres Hybrid Search<br/>Dense HNSW + Strict websearch FTS + Short-Circuited OR FTS -> RRF"]
+    UI["Next.js App Router + Vercel AI SDK UI (frontend/)"] -->|"HttpOnly rag_token -> /api/chat"| Req["FastAPI Backend (/auth/*, /sessions/*, /retrieve, /query/stream)"]
+    Req --> Auth["JWT Auth + Per-User TokenBucket + Daily Token Budget (429)"]
+    Auth --> InGuard["Stage 5 Input Guardrail<br/>screen_user_input (injection sanitize/block + PII scrub)"]
+    InGuard --> Context["Multi-Turn Session History + Query Contextualizer"]
+    Context --> PreRet["Stage 4 Pre-Retrieval<br/>normalize_query + alias module routing + OR tsquery"]
+    PreRet --> Retrieve["Stage 4 Single-CTE Postgres Hybrid Search + SQL ACLs<br/>Dense HNSW + Strict & OR FTS + allowed_roles && -> RRF"]
     Retrieve --> Rerank["Hosted Reranker (Jina/Cohere, 0.5s gate + timeout fallback)"]
-    Rerank --> Assemble["Jaccard Dedup -> Bidirectional Neighbor Expansion -> Contiguous Span Merge"]
+    Rerank --> Assemble["Jaccard Dedup -> ACL-Scoped Neighbor Expansion -> Contiguous Span Merge"]
     Assemble --> Refusal{"Pre-Refusal Gate<br/>empty or low_confidence?"}
     Refusal -- Yes --> RefusalResp["Deterministic Refusal (0 LLM tokens)"]
-    Refusal -- No --> Cache{"InMemoryTTLCache<br/>(query + index_version + prompt_version + model_chain)"}
-    Cache -- Hit --> Out["Verified Cited Response / SSE"]
+    Refusal -- No --> Cache{"Role- & History-Scoped InMemoryTTLCache"}
+    Cache -- Hit --> Out["Vercel AI SDK UI Stream / Verified Cited Response"]
     Cache -- Miss --> Gateway["LLMGateway (httpx): Gemini -> Groq -> OpenRouter<br/>Circuit Breaker + Bounded Jitter Retry + Retrieval-Only Fallback"]
-    Gateway --> OutGuard["CitationVerifier + Canary/Secret Scanner + 1 Repair Retry"]
-    OutGuard --> CacheWrite["Store Grounded Non-Fallback Result in Cache"]
+    Gateway --> OutGuard["CitationVerifier + Canary/Secret Scanner + Turn & Token Persistence"]
+    OutGuard --> CacheWrite["Store Grounded Result + Persist Session Turn"]
     CacheWrite --> Obs["JSON Telemetry Log + Non-Blocking Langfuse Trace"]
     Obs --> Out
 ```
@@ -52,7 +54,8 @@ flowchart TD
 | **Vector + Lexical Storage** | Neon Serverless Postgres (`pgvector` HNSW `vector(1536)` + stored `tsvector` GIN) via `psycopg3` | Local ChromaDB (`./chroma_db`), managed Qdrant/Pinecone | Eliminates ephemeral container disk loss, adds native ACID index swaps + BM25/FTS + B-tree filters in a single round-trip CTE query. |
 | **Embedding Model & Dimension** | `models/gemini-embedding-001` at `1536` dims with explicit L2 normalization | Full `3072` dims, local `sentence-transformers` | `pgvector` HNSW `vector` caps at `2000` dims; `1536` fits cleanly with strong MRL retention and avoids 400+ MB PyTorch RAM overhead. |
 | **Multi-Provider LLM Gateway** | Pure `httpx.AsyncClient` adapters (`Gemini -> Groq -> OpenRouter`) + `CircuitBreaker` | `litellm`, `langchain` wrapper chains on API hot path | Cuts import memory and cold start latency dramatically while retaining exact control over `400` fail-fast, SSE parsing, circuit states, and `retrieval_only_fallback`. |
-| **Streaming Architecture** | Staged SSE (`retrieval -> delta -> citations -> done`) with safety holdback buffer | Unbuffered raw pass-through, blocking JSON-only `/query` | Gives clients instant evidence cards on `retrieval`, prevents mid-token canary/secret leaks via full-buffer prefix scanning, and streams verified inline `[chunk_id=...]` citations. |
+| **Streaming & Web UI Architecture** | Next.js App Router (`frontend/`) + Vercel AI SDK Route Handler (`createUIMessageStream`) over FastAPI staged SSE (`retrieval -> delta -> citations -> done`) | Browser-stored `localStorage` JWTs, blocking JSON `/query`, retired `app.py` Streamlit prototype | Keeps JWTs inside `HttpOnly` cookies via server-side `/api/*` proxies, supports Render cold-start warm-up polling, and preserves instant source drawers + safety buffer prefix scanning. |
+| **Access Control & Sessions** | Stdlib HS256 JWT + `hashlib.scrypt` + Postgres SQL `allowed_roles &&` + `chat_sessions`/`user_token_usage` | Heavy external auth SDKs, post-retrieval Python ACL filtering | Restricts chunk reads directly inside SQL search & neighbor expansion, persists multi-turn history per owner, and stays within the 512 MB RAM ceiling. |
 | **Reranking** | Optional hosted Jina/Cohere HTTP API (`0.5s` timeout + confident consensus skip gate) | Local cross-encoder (`bge-reranker-large` ONNX/Torch) | Preserves Render 512 MB RAM ceiling and skips extra HTTP hops when top dense & strict lexical ranks already agree with high confidence. |
 
 ---
@@ -92,6 +95,10 @@ Evaluation is strictly split between **Stage 4 Retrieval** (`Recall@k`, `MRR`, `
    - `verify_output_and_citations` strips phantom page numbers and unowned `cited_chunk_ids`, triggers 1 bounded repair retry when evidence exists without valid citations, and blocks leaked credentials/canaries.
 4. **Total-Outage Fallback:**
    - If Gemini, Groq, and OpenRouter fail or have `OPEN` circuit breakers while Stage 4 retrieved blocks, `LLMGateway` returns deterministic extractive excerpts (`retrieval_only_fallback`) instead of failing with `502`/`503`.
+5. **Auth, Role ACLs & Budgets:**
+   - Public `/auth/register` restricts self-registration to `student` and `guest` roles (`403 Forbidden` for `instructor` or `admin`), while SQL `allowed_roles &&` filtering runs inside both hybrid CTE retrieval and neighbor lookup queries and cache keys isolate `user_id`, `role`, and `history_hash`.
+
+See [docs/runbook.md](runbook.md) for deployment topology, cold-start recovery, secret rotation, and incident triage.
 
 ---
 

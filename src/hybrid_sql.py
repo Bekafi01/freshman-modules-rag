@@ -93,6 +93,7 @@ def build_search_sql_and_params(
     rrf_lexical_weight: float,
     rrf_relaxed_lexical_weight: float,
     min_strict_lexical_hits: int,
+    allowed_roles: Sequence[str] | None = None,
 ) -> tuple[str, tuple[Any, ...]]:
     """Build a single-round-trip hybrid (or lexical-only fallback) RRF CTE SQL query."""
     base_filters: list[str] = []
@@ -103,6 +104,9 @@ def build_search_sql_and_params(
     if block_type is not None:
         base_filters.append("block_type = %s")
         base_params.append(block_type)
+    if allowed_roles is not None:
+        base_filters.append("allowed_roles && %s::text[]")
+        base_params.append(list(allowed_roles))
 
     filter_where = f"WHERE {' AND '.join(base_filters)}" if base_filters else ""
     strict_clause = "search_tsv @@ websearch_to_tsquery('english', %s)"

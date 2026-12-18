@@ -1,0 +1,90 @@
+@import "tailwindcss";
+
+:root {
+  --background: #020617;
+  --foreground: #f1f5f9;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-geist-sans);
+  --font-mono: var(--font-geist-mono);
+}
+
+body {
+  background: var(--background);
+  color: var(--foreground);
+}
+
+/* Academic prose rendering for streamed textbook answers */
+.academic-prose {
+  line-height: 1.65;
+}
+
+.academic-prose p + p {
+  margin-top: 0.75rem;
+}
+
+.academic-prose ul,
+.academic-prose ol {
+  margin: 0.6rem 0 0.75rem 1.25rem;
+}
+
+.academic-prose ul {
+  list-style-type: disc;
+}
+
+.academic-prose ol {
+  list-style-type: decimal;
+}
+
+.academic-prose li + li {
+  margin-top: 0.25rem;
+}
+
+.academic-prose h1,
+.academic-prose h2,
+.academic-prose h3 {
+  font-weight: 600;
+  margin-top: 1rem;
+  margin-bottom: 0.4rem;
+  color: #f8fafc;
+}
+
+.academic-prose blockquote {
+  border-left: 3px solid #34d399;
+  padding-left: 0.85rem;
+  color: #cbd5e1;
+  margin: 0.75rem 0;
+}
+
+.academic-prose table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.75rem 0;
+  font-size: 0.875rem;
+}
+
+.academic-prose th,
+.academic-prose td {
+  border: 1px solid #334155;
+  padding: 0.45rem 0.65rem;
+  text-align: left;
+}
+
+.academic-prose th {
+  background-color: #0f172a;
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.academic-prose pre {
+  background-color: #0f172a;
+  border: 1px solid #1e293b;
+  border-radius: 0.5rem;
+  padding: 0.75rem;
+  overflow-x: auto;
+  margin: 0.75rem 0;
+  font-size: 0.85rem;
+}

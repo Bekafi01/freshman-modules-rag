@@ -1,7 +1,9 @@
-from typing import Literal
+from datetime import datetime
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
+from src.auth import UserRole
 from src.schemas import BlockType
 
 
@@ -75,6 +77,7 @@ class QueryRequest(BaseModel):
     module: str | None = Field(default=None, max_length=100)
     block_type: BlockType | None = None
     top_k: int = Field(default=4, ge=1, le=8)
+    session_id: str | None = Field(default=None, max_length=128)
 
 
 class CitedAnswer(BaseModel):
@@ -114,6 +117,7 @@ class FeedbackRequest(BaseModel):
     rating: Literal[-1, 1]
     category: str | None = Field(default=None, max_length=64)
     comment: str | None = Field(default=None, max_length=1000)
+    session_id: str | None = Field(default=None, max_length=128)
 
 
 class FeedbackResponse(BaseModel):
@@ -121,3 +125,64 @@ class FeedbackResponse(BaseModel):
     trace_id: str
     rating: Literal[-1, 1]
     status: Literal["recorded"] = "recorded"
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=5, max_length=254)
+    password: str = Field(min_length=8, max_length=128)
+    role: UserRole = "student"
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        local, sep, domain = cleaned.partition("@")
+        if not sep or not local or "." not in domain:
+            raise ValueError("Invalid email address.")
+        return cleaned
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class UserProfileResponse(BaseModel):
+    user_id: str
+    email: str
+    role: UserRole
+    daily_token_limit: int
+    tokens_used_today: int = 0
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: Literal["bearer"] = "bearer"
+    user: UserProfileResponse
+
+
+class SessionCreateRequest(BaseModel):
+    title: str = Field(default="New Chat", min_length=1, max_length=120)
+    module_filter: str | None = Field(default=None, max_length=100)
+
+
+class SessionSummary(BaseModel):
+    session_id: str
+    title: str
+    module_filter: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ChatMessageItem(BaseModel):
+    message_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    trace_id: str | None = None
+    citations: dict[str, Any] | None = None
+    created_at: datetime
+
+
+class SessionDetailResponse(BaseModel):
+    session: SessionSummary
+    messages: list[ChatMessageItem]
