@@ -275,7 +275,12 @@ class LangfuseObserver:
 
 @runtime_checkable
 class FeedbackStoreProtocol(Protocol):
-    async def save_feedback(self, payload: FeedbackRequest) -> FeedbackResponse: ...
+    async def save_feedback(
+        self,
+        payload: FeedbackRequest,
+        *,
+        user_id: str | None = None,
+    ) -> FeedbackResponse: ...
 
 
 class AsyncPostgresFeedbackStore:
@@ -284,16 +289,31 @@ class AsyncPostgresFeedbackStore:
     def __init__(self, pool: _FeedbackPoolProtocol) -> None:
         self._pool = pool
 
-    async def save_feedback(self, payload: FeedbackRequest) -> FeedbackResponse:
+    async def save_feedback(
+        self,
+        payload: FeedbackRequest,
+        *,
+        user_id: str | None = None,
+    ) -> FeedbackResponse:
         feedback_id = uuid.uuid4().hex[:24]
         safe_comment = mask_pii(payload.comment)[0] if payload.comment else None
         async with self._pool.connection() as conn:
             await conn.execute(
                 """
-                INSERT INTO query_feedback (feedback_id, trace_id, rating, category, comment)
-                VALUES (%s, %s, %s, %s, %s)
+                INSERT INTO query_feedback (
+                    feedback_id, trace_id, rating, category, comment, user_id, session_id
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
                 """,
-                (feedback_id, payload.trace_id, payload.rating, payload.category, safe_comment),
+                (
+                    feedback_id,
+                    payload.trace_id,
+                    payload.rating,
+                    payload.category,
+                    safe_comment,
+                    user_id,
+                    payload.session_id,
+                ),
             )
         return FeedbackResponse(
             feedback_id=feedback_id,
@@ -307,12 +327,19 @@ class InMemoryFeedbackStore:
 
     def __init__(self) -> None:
         self.items: list[FeedbackResponse] = []
+        self.metadata: list[tuple[str, str | None, str | None]] = []
 
-    async def save_feedback(self, payload: FeedbackRequest) -> FeedbackResponse:
+    async def save_feedback(
+        self,
+        payload: FeedbackRequest,
+        *,
+        user_id: str | None = None,
+    ) -> FeedbackResponse:
         record = FeedbackResponse(
             feedback_id=uuid.uuid4().hex[:24],
             trace_id=payload.trace_id,
             rating=payload.rating,
         )
         self.items.append(record)
+        self.metadata.append((record.feedback_id, user_id, payload.session_id))
         return record

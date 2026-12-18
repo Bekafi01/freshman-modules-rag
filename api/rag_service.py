@@ -1,14 +1,15 @@
 import hashlib
+import inspect
 import json
 import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import AbstractAsyncContextManager
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, cast, runtime_checkable
 
 import httpx
-from fastapi import HTTPException
+from fastapi import HTTPException, status
 from langchain_core.documents import Document
 from pgvector import Vector
 
@@ -20,6 +21,7 @@ from api.schemas import (
     RetrievedBlock,
     RetrieveResponse,
 )
+from src.auth import AuthenticatedUser, resolve_allowed_roles
 from src.embeddings import EmbeddingClient
 from src.guardrails import (
     build_insufficient_evidence_answer,
@@ -39,7 +41,7 @@ from src.hybrid_sql import (
 from src.hybrid_sql import (
     row_to_document as _row_to_document,
 )
-from src.llm_gateway import LLMGateway, LLMGatewayProtocol
+from src.llm_gateway import ContextualizerProtocol, LLMGateway, LLMGatewayProtocol
 from src.observability import LangfuseObserver, log_query_telemetry
 from src.pg_store import check_embedding_compatibility
 from src.prompts import (
@@ -76,6 +78,7 @@ from src.retrieval_pre import (
     validate_block_type_filter,
 )
 from src.schemas import BlockType
+from src.session_store import SessionStoreProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +118,48 @@ class TelemetryRetrieverProtocol(RetrieverProtocol, Protocol):
     ) -> RetrieveResponse: ...
 
 
+@runtime_checkable
+class ACLRetrieverProtocol(RetrieverProtocol, Protocol):
+    async def retrieve_with_telemetry(
+        self,
+        query: str,
+        module: str | None = None,
+        block_type: BlockType | None = None,
+        top_k: int = 4,
+        *,
+        allowed_roles: Sequence[str] | None = None,
+    ) -> RetrieveResponse: ...
+
+
+async def execute_telemetry_retrieve(
+    retriever: TelemetryRetrieverProtocol,
+    *,
+    query: str,
+    module: str | None = None,
+    block_type: BlockType | None = None,
+    top_k: int = 4,
+    allowed_roles: Sequence[str] | None = None,
+) -> RetrieveResponse:
+    """Invoke `retrieve_with_telemetry`, passing `allowed_roles` only when supported."""
+    if allowed_roles is not None and "allowed_roles" in inspect.signature(
+        retriever.retrieve_with_telemetry
+    ).parameters:
+        acl_retriever = cast(ACLRetrieverProtocol, retriever)
+        return await acl_retriever.retrieve_with_telemetry(
+            query=query,
+            module=module,
+            block_type=block_type,
+            top_k=top_k,
+            allowed_roles=allowed_roles,
+        )
+    return await retriever.retrieve_with_telemetry(
+        query=query,
+        module=module,
+        block_type=block_type,
+        top_k=top_k,
+    )
+
+
 def _opt_float(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
@@ -138,14 +183,23 @@ class _PostgresChunkLookupStore:
         *,
         ids: list[str] | None = None,
         include: list[str] | None = None,
+        allowed_roles: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         _ = include
         if not ids:
             return {"ids": [], "documents": [], "metadatas": []}
 
-        sql = f"{_SELECT_CHUNK_COLUMNS}\nWHERE chunk_id = ANY(%s)"
+        if allowed_roles is not None:
+            sql = (
+                f"{_SELECT_CHUNK_COLUMNS}\n"
+                "WHERE chunk_id = ANY(%s) AND allowed_roles && %s::text[]"
+            )
+            params: tuple[Any, ...] = (list(ids), list(allowed_roles))
+        else:
+            sql = f"{_SELECT_CHUNK_COLUMNS}\nWHERE chunk_id = ANY(%s)"
+            params = (list(ids),)
         async with self._pool.connection() as conn:
-            cur = await conn.execute(sql, (list(ids),))
+            cur = await conn.execute(sql, params)
             rows = await cur.fetchall()
 
         docs = [_row_to_document(row) for row in rows]
@@ -154,6 +208,31 @@ class _PostgresChunkLookupStore:
             "documents": [doc.page_content for doc in docs],
             "metadatas": [dict(doc.metadata) for doc in docs],
         }
+
+
+class _ScopedChunkLookupStore:
+    """Per-request ACL view wrapping `_PostgresChunkLookupStore` for neighbor expansion."""
+
+    def __init__(
+        self,
+        base_store: _PostgresChunkLookupStore,
+        *,
+        allowed_roles: Sequence[str] | None = None,
+    ) -> None:
+        self._base_store = base_store
+        self._allowed_roles = allowed_roles
+
+    async def get(
+        self,
+        *,
+        ids: list[str] | None = None,
+        include: list[str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._base_store.get(
+            ids=ids,
+            include=include,
+            allowed_roles=self._allowed_roles,
+        )
 
 
 class PostgresRetriever:
@@ -263,6 +342,8 @@ class PostgresRetriever:
         module: str | None = None,
         block_type: BlockType | None = None,
         top_k: int = 4,
+        *,
+        allowed_roles: Sequence[str] | None = None,
     ) -> tuple[list[Document], list[AssembledContextBlock], RetrievalTelemetry]:
         started_total = time.perf_counter()
         normalized_query = normalize_query(query)
@@ -324,8 +405,13 @@ class PostgresRetriever:
             rrf_lexical_weight=self._settings.rrf_lexical_weight,
             rrf_relaxed_lexical_weight=self._settings.rrf_relaxed_lexical_weight,
             min_strict_lexical_hits=self._settings.min_strict_lexical_hits,
+            allowed_roles=allowed_roles,
         )
-        is_filtered = effective_module is not None or validated_block_type is not None
+        is_filtered = (
+            effective_module is not None
+            or validated_block_type is not None
+            or allowed_roles is not None
+        )
         rows = await self._execute_search_query(
             sql,
             params,
@@ -429,9 +515,13 @@ class PostgresRetriever:
             max_per_doc=max_per_doc,
         )
         selected_primary = deduped_docs[:top_k]
+        scoped_lookup = _ScopedChunkLookupStore(
+            self._lookup_store,
+            allowed_roles=allowed_roles,
+        )
         expanded_docs = await expand_neighbor_chunks_async(
             selected_primary,
-            self._lookup_store,
+            scoped_lookup,
             forward_steps=self._settings.neighbor_forward_steps,
             backward_steps=self._settings.neighbor_backward_steps,
             max_context_tokens=self._max_context_tokens,
@@ -472,12 +562,15 @@ class PostgresRetriever:
         module: str | None = None,
         block_type: BlockType | None = None,
         top_k: int = 4,
+        *,
+        allowed_roles: Sequence[str] | None = None,
     ) -> RetrieveResponse:
         _, assembled_blocks, telemetry = await self._run_pipeline(
             query=query,
             module=module,
             block_type=block_type,
             top_k=top_k,
+            allowed_roles=allowed_roles,
         )
         blocks = [
             RetrievedBlock(
@@ -563,6 +656,7 @@ class RAGService:
         gateway: LLMGatewayProtocol | None = None,
         cache: ResponseCacheProtocol | None = None,
         observer: LangfuseObserver | None = None,
+        session_store: SessionStoreProtocol | None = None,
     ) -> None:
         self._settings = settings
         self._retriever = retriever
@@ -590,6 +684,7 @@ class RAGService:
                 http_client=http_client,
             )
         )
+        self._session_store = session_store
 
     def _canary_value(self) -> str | None:
         if self._settings.canary_token is None:
@@ -619,6 +714,104 @@ class RAGService:
             scope_key=scope_key,
         )
 
+    async def _enforce_token_budget(self, user: AuthenticatedUser | None) -> None:
+        if user is None or self._session_store is None:
+            return
+        used_today = await self._session_store.get_tokens_used_today(user.user_id)
+        if used_today >= user.daily_token_limit:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Daily token budget exceeded. Please try again tomorrow.",
+            )
+
+    async def _prepare_session_context(
+        self,
+        *,
+        user: AuthenticatedUser | None,
+        session_id: str | None,
+    ) -> tuple[list[tuple[str, str]], str]:
+        if session_id is None or self._session_store is None:
+            return [], "none"
+        if user is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Authentication is required for session access.",
+            )
+        history = await self._session_store.get_recent_history(
+            session_id,
+            user.user_id,
+            limit=6,
+        )
+        if history is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Chat session not found.",
+            )
+        pairs: list[tuple[str, str]] = [(str(msg.role), msg.content) for msg in history]
+        if not pairs:
+            return [], "none"
+        digest = hashlib.sha256(
+            json.dumps(pairs, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:12]
+        return pairs, digest
+
+    def _build_scope_key(
+        self,
+        *,
+        user: AuthenticatedUser | None,
+        history_hash: str,
+        stream: bool = False,
+    ) -> str:
+        prefix = "stream:" if stream else ""
+        if user is not None:
+            return f"{prefix}user:{user.user_id}:role:{user.role}:hist:{history_hash}"
+        return f"{prefix}public:hist:{history_hash}"
+
+    async def _persist_turn_and_usage(
+        self,
+        *,
+        user: AuthenticatedUser | None,
+        session_id: str | None,
+        user_text: str,
+        assistant_text: str,
+        trace_id: str,
+        module_val: str,
+        page_numbers: list[int],
+        cited_chunk_ids: list[str],
+        confidence: str,
+        refused: bool,
+        tokens_delta: int,
+    ) -> None:
+        if self._session_store is None or user is None:
+            return
+        if session_id is not None:
+            await self._session_store.append_message(
+                session_id,
+                user.user_id,
+                role="user",
+                content=user_text,
+            )
+            citations_payload = json.dumps(
+                {
+                    "module": module_val,
+                    "page_numbers": page_numbers,
+                    "cited_chunk_ids": cited_chunk_ids,
+                    "confidence": confidence,
+                    "refused": refused,
+                },
+                ensure_ascii=False,
+            )
+            await self._session_store.append_message(
+                session_id,
+                user.user_id,
+                role="assistant",
+                content=assistant_text,
+                trace_id=trace_id,
+                citations_json=citations_payload,
+            )
+        if tokens_delta > 0:
+            await self._session_store.add_tokens_used(user.user_id, tokens_delta)
+
     async def _retrieve_blocks(
         self,
         *,
@@ -626,13 +819,16 @@ class RAGService:
         module: str | None,
         block_type: BlockType | None,
         top_k: int,
+        allowed_roles: Sequence[str] | None = None,
     ) -> tuple[list[RetrievedBlock], RetrievalTelemetry | None]:
         if isinstance(self._retriever, TelemetryRetrieverProtocol):
-            res = await self._retriever.retrieve_with_telemetry(
+            res = await execute_telemetry_retrieve(
+                self._retriever,
                 query=question,
                 module=module,
                 block_type=block_type,
                 top_k=top_k,
+                allowed_roles=allowed_roles,
             )
             return res.blocks, res.telemetry
         docs = await self._retriever.retrieve(question, module, top_k)
@@ -646,10 +842,18 @@ class RAGService:
         *,
         block_type: BlockType | None = None,
         request_id: str | None = None,
+        user: AuthenticatedUser | None = None,
+        session_id: str | None = None,
     ) -> QueryResponse:
         started_at = time.perf_counter()
         trace_id = request_id or uuid.uuid4().hex[:24]
         prompt_tpl = self._prompt_registry.from_settings(self._settings)
+        await self._enforce_token_budget(user)
+        history_pairs, history_hash = await self._prepare_session_context(
+            user=user,
+            session_id=session_id,
+        )
+        allowed_roles = resolve_allowed_roles(user.role) if user is not None else None
 
         screening = screen_user_input(
             question,
@@ -696,11 +900,19 @@ class RAGService:
             )
             return resp
 
+        retrieval_question = screening.sanitized_text
+        if history_pairs and isinstance(self._gateway, ContextualizerProtocol):
+            retrieval_question = await self._gateway.contextualize_query(
+                screening.sanitized_text,
+                history_pairs,
+            )
+
         blocks, telemetry = await self._retrieve_blocks(
-            question=screening.sanitized_text,
+            question=retrieval_question,
             module=module,
             block_type=block_type,
             top_k=top_k,
+            allowed_roles=allowed_roles,
         )
 
         # Two-stage pre-refusal gate (skips LLM when blocks empty or low_confidence=True)
@@ -724,6 +936,19 @@ class RAGService:
                 retrieval_telemetry=telemetry,
                 generation_telemetry=gen_tel,
             )
+            await self._persist_turn_and_usage(
+                user=user,
+                session_id=session_id,
+                user_text=screening.sanitized_text,
+                assistant_text=resp.answer,
+                trace_id=trace_id,
+                module_val=resp.module,
+                page_numbers=resp.page_numbers,
+                cited_chunk_ids=resp.cited_chunk_ids,
+                confidence=resp.confidence,
+                refused=resp.refused,
+                tokens_delta=0,
+            )
             log_query_telemetry(
                 logger,
                 request_id=trace_id,
@@ -741,18 +966,21 @@ class RAGService:
             )
             return resp
 
-        norm_query = telemetry.normalized_query if telemetry else normalize_query(screening.sanitized_text)
+        norm_query = (
+            telemetry.normalized_query if telemetry else normalize_query(retrieval_question)
+        )
         effective_mod = (
             telemetry.effective_module if telemetry else normalize_module_filter(module)
         )
         effective_bt = telemetry.block_type if telemetry else block_type
+        scope_key = self._build_scope_key(user=user, history_hash=history_hash, stream=False)
         cache_key = self._cache_key(
             normalized_query=norm_query,
             effective_module=effective_mod,
             block_type=effective_bt,
             top_k=top_k,
             prompt_tpl=prompt_tpl,
-            scope_key="public",
+            scope_key=scope_key,
         )
         cached = self._cache.get(cache_key)
         if cached is not None:
@@ -787,6 +1015,19 @@ class RAGService:
                     "generation_telemetry": cached_gen,
                 }
             )
+            await self._persist_turn_and_usage(
+                user=user,
+                session_id=session_id,
+                user_text=screening.sanitized_text,
+                assistant_text=hit_resp.answer,
+                trace_id=trace_id,
+                module_val=hit_resp.module,
+                page_numbers=hit_resp.page_numbers,
+                cited_chunk_ids=hit_resp.cited_chunk_ids,
+                confidence=hit_resp.confidence,
+                refused=hit_resp.refused,
+                tokens_delta=0,
+            )
             log_query_telemetry(
                 logger,
                 request_id=trace_id,
@@ -810,6 +1051,7 @@ class RAGService:
             question=screening.sanitized_text,
             blocks=blocks,
             streaming=False,
+            chat_history=history_pairs,
         )
 
         gen_res = await self._gateway.generate_structured(
@@ -904,6 +1146,19 @@ class RAGService:
         ):
             self._cache.set(cache_key, resp)
 
+        await self._persist_turn_and_usage(
+            user=user,
+            session_id=session_id,
+            user_text=screening.sanitized_text,
+            assistant_text=resp.answer,
+            trace_id=trace_id,
+            module_val=resp.module,
+            page_numbers=resp.page_numbers,
+            cited_chunk_ids=resp.cited_chunk_ids,
+            confidence=resp.confidence,
+            refused=resp.refused,
+            tokens_delta=total_in + total_out,
+        )
         log_query_telemetry(
             logger,
             request_id=trace_id,
@@ -929,11 +1184,19 @@ class RAGService:
         *,
         block_type: BlockType | None = None,
         request_id: str | None = None,
+        user: AuthenticatedUser | None = None,
+        session_id: str | None = None,
     ) -> AsyncIterator[str]:
         """Yield staged SSE events: `retrieval` -> safety-buffered `delta` -> `citations` -> `done`."""
         started_at = time.perf_counter()
         trace_id = request_id or uuid.uuid4().hex[:24]
         prompt_tpl = self._prompt_registry.from_settings(self._settings)
+        await self._enforce_token_budget(user)
+        history_pairs, history_hash = await self._prepare_session_context(
+            user=user,
+            session_id=session_id,
+        )
+        allowed_roles = resolve_allowed_roles(user.role) if user is not None else None
 
         screening = screen_user_input(
             question,
@@ -973,11 +1236,19 @@ class RAGService:
             )
             return
 
+        retrieval_question = screening.sanitized_text
+        if history_pairs and isinstance(self._gateway, ContextualizerProtocol):
+            retrieval_question = await self._gateway.contextualize_query(
+                screening.sanitized_text,
+                history_pairs,
+            )
+
         blocks, telemetry = await self._retrieve_blocks(
-            question=screening.sanitized_text,
+            question=retrieval_question,
             module=module,
             block_type=block_type,
             top_k=top_k,
+            allowed_roles=allowed_roles,
         )
         yield _format_sse_event(
             "retrieval",
@@ -1023,20 +1294,40 @@ class RAGService:
                     "generation_telemetry": gen_tel.model_dump(),
                 },
             )
+            await self._persist_turn_and_usage(
+                user=user,
+                session_id=session_id,
+                user_text=screening.sanitized_text,
+                assistant_text=refusal.answer,
+                trace_id=trace_id,
+                module_val=refusal.module,
+                page_numbers=[],
+                cited_chunk_ids=[],
+                confidence="low",
+                refused=True,
+                tokens_delta=0,
+            )
             return
 
-        norm_query = telemetry.normalized_query if telemetry else normalize_query(screening.sanitized_text)
+        norm_query = (
+            telemetry.normalized_query if telemetry else normalize_query(retrieval_question)
+        )
         effective_mod = (
             telemetry.effective_module if telemetry else normalize_module_filter(module)
         )
         effective_bt = telemetry.block_type if telemetry else block_type
+        stream_scope_key = self._build_scope_key(
+            user=user,
+            history_hash=history_hash,
+            stream=True,
+        )
         stream_cache_key = self._cache_key(
             normalized_query=norm_query,
             effective_module=effective_mod,
             block_type=effective_bt,
             top_k=top_k,
             prompt_tpl=prompt_tpl,
-            scope_key="stream",
+            scope_key=stream_scope_key,
         )
         cached_stream = self._cache.get(stream_cache_key)
         if cached_stream is not None:
@@ -1074,6 +1365,19 @@ class RAGService:
                     "generation_telemetry": cached_tel.model_dump(),
                 },
             )
+            await self._persist_turn_and_usage(
+                user=user,
+                session_id=session_id,
+                user_text=screening.sanitized_text,
+                assistant_text=cached_stream.answer,
+                trace_id=trace_id,
+                module_val=cached_stream.module,
+                page_numbers=cached_stream.page_numbers,
+                cited_chunk_ids=cached_stream.cited_chunk_ids,
+                confidence=cached_stream.confidence,
+                refused=cached_stream.refused,
+                tokens_delta=0,
+            )
             return
 
         canary_val = self._canary_value()
@@ -1082,6 +1386,7 @@ class RAGService:
             question=screening.sanitized_text,
             blocks=blocks,
             streaming=True,
+            chat_history=history_pairs,
         )
 
         # Sliding-window safety buffer prevents mid-token canary/secret leaks
@@ -1240,6 +1545,19 @@ class RAGService:
             )
             self._cache.set(stream_cache_key, stream_snapshot)
 
+        await self._persist_turn_and_usage(
+            user=user,
+            session_id=session_id,
+            user_text=screening.sanitized_text,
+            assistant_text=full_streamed_text,
+            trace_id=trace_id,
+            module_val=cite_mod,
+            page_numbers=cite_pages,
+            cited_chunk_ids=cite_ids,
+            confidence=conf,
+            refused=refused_flag,
+            tokens_delta=in_toks + out_toks,
+        )
         log_query_telemetry(
             logger,
             request_id=trace_id,

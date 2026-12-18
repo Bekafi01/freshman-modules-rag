@@ -444,12 +444,14 @@ def create_async_pool(
     )
 
 
+def create_selector_event_loop() -> asyncio.AbstractEventLoop:
+    """Create a SelectorEventLoop required by psycopg3 async connections on Windows."""
+    return asyncio.SelectorEventLoop(selectors.SelectSelector())
+
+
 def run_async_compat[T](coro: Coroutine[Any, Any, T]) -> T:
     """Execute a coroutine with SelectorEventLoop on Windows for psycopg3 async mode."""
     if sys.platform == "win32":
-        return asyncio.run(
-            coro,
-            loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
-        )
+        return asyncio.run(coro, loop_factory=create_selector_event_loop)
     return asyncio.run(coro)
 

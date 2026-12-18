@@ -28,27 +28,29 @@ flowchart TD
         PDF["4 Textbook PDFs (data/raw)"] --> Load["Stage 1: src/load.py<br/>PyMuPDF + Quality Flags + Optional Gemini Vision"]
         Load --> Chunk["Stage 2: src/chunk.py<br/>Structure-Aware tiktoken Chunker (678 Chunks)<br/>Prev/Next Links & Table Protection"]
         Chunk --> Embed["Stage 3: src/embeddings.py & src/index.py<br/>L2-Normalized Gemini Embedding (1536 dims)<br/>Embed-Before-Delete ACID Sync"]
-        Embed --> Neon[("Neon Postgres<br/>chunks (HNSW + GIN tsvector)<br/>index_state / query_feedback")]
+        Embed --> Neon[("Neon Postgres<br/>chunks (HNSW + GIN + ACLs)<br/>users / chat_sessions / user_token_usage")]
     end
 
-    subgraph Runtime ["2. Hybrid Retrieval, Guardrails & Multi-Provider Gateway"]
-        Req["Client: /retrieve, /query, /query/stream, /feedback"] --> InGuard["Input Guardrails + Per-IP Rate Limit + PII Scrub"]
-        InGuard --> CTE["Stage 4: Single-CTE Postgres Hybrid Search<br/>Dense HNSW (<=>) + Strict & OR FTS -> RRF"]
-        CTE --> Assemble["Optional Hosted Rerank -> Jaccard Dedup -> Neighbor Merge"]
+    subgraph Runtime ["2. Next.js UI, Auth, Hybrid Retrieval & Multi-Provider Gateway"]
+        FE["Next.js App Router + Vercel AI SDK (frontend/)<br/>HttpOnly rag_token -> /api/chat Route Handler"] --> Req["FastAPI (/auth/*, /sessions/*, /retrieve, /query/stream)"]
+        Req --> InGuard["JWT Auth + SQL Role ACLs + Per-User Budgets + Input Guardrails"]
+        InGuard --> CTE["Stage 4: Single-CTE Postgres Hybrid Search<br/>Dense HNSW (<=>) + Strict & OR FTS + allowed_roles -> RRF"]
+        CTE --> Assemble["Optional Hosted Rerank -> Jaccard Dedup -> ACL Neighbor Merge"]
         Assemble --> Gate{"Pre-Refusal Gate<br/>(0 LLM tokens if empty / low_confidence)"}
-        Gate -- Pass --> Cache["Versioned InMemoryTTLCache"]
+        Gate -- Pass --> Cache["Role- & Session-Scoped InMemoryTTLCache"]
         Cache -- Miss --> GW["Stage 5: Pure httpx LLMGateway<br/>Gemini -> Groq -> OpenRouter + Circuit Breaker + Fallback"]
-        GW --> Verifier["CitationVerifier + Canary/Secret Scan + Repair Retry"]
+        GW --> Verifier["CitationVerifier + Canary Scan + Turn/Token Persistence"]
         Verifier --> Obs["JSON Logs + Non-Blocking Langfuse Traces"]
     end
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the full Architecture Decision Record (ADR), failure modes, and 100x scaling roadmap.
+See [docs/architecture.md](docs/architecture.md) for the full Architecture Decision Record (ADR) and [docs/runbook.md](docs/runbook.md) for the operational runbook.
 
 ---
 
 ## Key Engineering Highlights
 
+- **Production Web Frontend, Auth & Multi-Turn Sessions:** Next.js App Router + TypeScript workspace (`frontend/`) translating FastAPI SSE streams via Vercel AI SDK `createUIMessageStream` (`useChat`), paired with `HttpOnly` JWT cookies, role-based SQL `allowed_roles &&` document ACLs, persistent Postgres `chat_sessions`/`chat_messages`, and per-user RPM + daily token budget enforcement.
 - **Single-Round-Trip Hybrid Search + RRF:** Combines pgvector HNSW cosine distance (`<=>`), strict `websearch_to_tsquery` FTS, and short-circuited `OR` `to_tsquery` fallback inside one CTE (`src/hybrid_sql.py`), plus `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` on B-tree filtered queries and lexical-only outage fallback.
 - **Bidirectional Neighbor Expansion & Span Merging:** Preserves chapter boundaries via `prev_chunk_id`/`next_chunk_id` links (`src/rag_context.py`), prunes non-adjacent near-duplicates with 3-gram Jaccard filtering, and merges contiguous chunks into cohesive citation spans.
 - **Zero-Weight Multi-Provider Gateway:** Shared `httpx.AsyncClient` failover (`Gemini -> Groq -> OpenRouter`) with `CircuitBreaker`, `400` fail-fast, jittered retries, extractive `retrieval_only_fallback` on total provider outage, and staged SSE streaming (`retrieval -> delta -> citations -> done`).
@@ -70,39 +72,51 @@ Live evaluation against Neon Postgres and live LLM endpoints is configured via `
 ```text
 freshman-modules-rag/
 ├── api/
-│   ├── config.py            # Pydantic v2 Settings (Neon, Stage 4 retrieval, Stage 5 gateway/guardrails)
-│   ├── main.py              # FastAPI app (/health, /retrieve, /query, /query/stream, /feedback)
-│   ├── rag_service.py       # PostgresRetriever, RAGService orchestration & staged SSE streaming
-│   └── schemas.py           # Request/response/telemetry contracts
+│   ├── config.py            # Pydantic v2 Settings (Neon, Stage 4 retrieval, Stage 5-6 auth/gateway/CORS)
+│   ├── main.py              # FastAPI app (/health, /auth/*, /sessions/*, /retrieve, /query, /query/stream, /feedback)
+│   ├── rag_service.py       # PostgresRetriever, RAGService orchestration, ACLs, sessions & staged SSE
+│   └── schemas.py           # Request/response/auth/session/telemetry contracts
+├── frontend/
+│   ├── app/                 # Next.js App Router pages (/login, /register, /) & /api/* Route Handlers
+│   ├── components/          # ChatWorkspace, MessageBubble, CitationDrawer, AuthForm, BackendWarmupBanner
+│   ├── lib/                 # Backend URL/cookie helpers & strict TypeScript stream contracts
+│   └── vercel.json          # Security headers & Vercel Hobby deployment config
 ├── src/
 │   ├── load.py              # Stage 1 PyMuPDF parser, quality flags & optional Vision remediation
 │   ├── chunk.py             # Stage 2 structure-aware tiktoken chunker (678 chunks)
 │   ├── embeddings.py        # Direct google-genai embedding client with L2 normalization & batching
-│   ├── pg_store.py          # Sync ACID PgChunkStore & async pgvector pool factory
+│   ├── pg_store.py          # Sync ACID PgChunkStore, async pgvector pool & Windows Selector loop compat
 │   ├── index.py             # Embed-before-delete Postgres indexing CLI
+│   ├── auth.py              # Stdlib HS256 JWT, salted scrypt hashing, role ACL hierarchy & UserAuthStore
+│   ├── session_store.py     # Ownership-enforced persistent chat sessions & daily user token budgets
 │   ├── retrieval_pre.py     # Query normalization, canonical module aliases & OR tsquery builder
-│   ├── hybrid_sql.py        # Shared single-CTE hybrid + RRF SQL builder & row mapper
+│   ├── hybrid_sql.py        # Shared single-CTE hybrid + RRF + ACL SQL builder & row mapper
 │   ├── reranker.py          # Lightweight hosted Jina/Cohere reranker + confidence skip gate
 │   ├── rag_context.py       # Bidirectional neighbor expansion, Jaccard pruning & span merging
-│   ├── prompts.py           # PromptRegistry with XML boundary, Sandwich Defense & canary support
+│   ├── prompts.py           # PromptRegistry with XML boundary, Sandwich Defense, history & canary support
 │   ├── guardrails.py        # PII scrubbing, injection screening, pre-refusal & CitationVerifier
-│   ├── llm_gateway.py       # Pure httpx Gemini/Groq/OpenRouter gateway, CircuitBreaker & fallback
-│   ├── response_cache.py    # Versioned bounded InMemoryTTLCache
+│   ├── llm_gateway.py       # Pure httpx Gemini/Groq/OpenRouter gateway, contextualizer & fallback
+│   ├── response_cache.py    # Versioned & role/session-scoped InMemoryTTLCache
 │   ├── observability.py     # JSON logging, TokenBucketRateLimiter, Langfuse & feedback store
-│   ├── eval_metrics.py      # Split retrieval/generation/safety metrics, slices, Kappa & gates
-│   ├── evaluate.py          # Stage 5 offline/live evaluator CLI
-│   ├── rag.py               # Lazy sync Postgres RAG module compatible with Streamlit UI
+│   ├── eval_metrics.py      # Split retrieval/generation/safety metrics, ablation deltas, Kappa & gates
+│   ├── evaluate.py          # Stage 5 offline/live/ablation evaluator CLI
+│   ├── rag.py               # Lazy sync Postgres RAG module compatible with legacy Streamlit UI
 │   └── retrieve.py          # Stage 4 hybrid retrieval CLI inspector
 ├── migrations/
 │   ├── 001_stage3_pgvector.sql
-│   └── 002_stage5_feedback.sql
+│   ├── 002_stage5_feedback.sql
+│   └── 003_stage6_auth_sessions_acls.sql
 ├── data/
 │   ├── processed/           # Cleaned Stage 1 JSON textbook snapshots
 │   └── eval_dataset.json    # 65 stratified golden test cases across 5 categories
 ├── docs/
-│   └── architecture.md      # Full Architecture Decision Record (ADR)
+│   ├── architecture.md      # Full Architecture Decision Record (ADR)
+│   └── runbook.md           # Production operational runbook (Render, Neon, Gemini quotas, JWT rotation)
 ├── tests/                   # Fully offline unit & FastAPI integration suite
+├── app.py                   # Retired/legacy Streamlit prototype (superseded by frontend/)
 ├── Dockerfile               # Multi-stage non-root container (<= 512 MB RAM target)
+├── render.yaml              # Render Free Web Service deployment blueprint
+├── docker-compose.yml       # Local container parity (+ optional local pgvector profile)
 ├── requirements.txt         # Locked runtime dependencies exported via uv
 └── pyproject.toml
 ```
@@ -124,14 +138,20 @@ Copy `.env.example` to `.env` and set at least `GEMINI_API_KEY` and `DATABASE_UR
 uv run python -m src.index --init-schema --verify-canary
 ```
 
-### 4. Run the FastAPI Server or Legacy Streamlit UI
+### 4. Run the FastAPI Backend & Next.js Frontend
 ```powershell
-# Production FastAPI backend
-uv run uvicorn api.main:app --host 0.0.0.0 --port 8000
+# Terminal 1: FastAPI backend (port 8000; Windows uses SelectorEventLoop for psycopg3 async)
+uv run python -m api.main
+# Or with Uvicorn directly on Windows:
+# uv run uvicorn api.main:app --host 127.0.0.1 --port 8000 --loop src.pg_store:create_selector_event_loop
 
-# Legacy Streamlit web UI
-uv run streamlit run app.py
+# Terminal 2: Next.js production tutor UI (port 3000)
+cd frontend
+npm install
+npm run dev
 ```
+
+*(Note: `app.py` is retained only as a retired/legacy Streamlit prototype and is excluded from production Docker builds.)*
 
 ### 5. Run Verification & Evaluation
 ```powershell
@@ -139,4 +159,5 @@ uv run ruff check api app.py src tests
 uv run mypy .
 uv run pytest -q
 uv run python -m src.evaluate --mode offline --fail-on-regression
+cd frontend; npm run lint; npx tsc --noEmit; npm run build
 ```

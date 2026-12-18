@@ -16,6 +16,7 @@ data/processed/
 data/eval_*.json
 docs/
 eval/
+frontend/
 scripts/
 tests/
 app.py

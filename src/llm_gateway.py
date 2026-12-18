@@ -182,6 +182,17 @@ class LLMGatewayProtocol(Protocol):
     ) -> AsyncIterator[LLMStreamEvent]: ...
 
 
+@runtime_checkable
+class ContextualizerProtocol(Protocol):
+    """Optional standalone follow-up query rewriter protocol."""
+
+    async def contextualize_query(
+        self,
+        question: str,
+        chat_history: Sequence[tuple[str, str]],
+    ) -> str: ...
+
+
 def _strip_json_fences(raw_text: str) -> str:
     cleaned = raw_text.strip()
     if cleaned.startswith("```"):
@@ -670,3 +681,75 @@ class LLMGateway:
             estimated_cost_usd=0.0,
             degraded_mode=fallback.degraded_mode,
         )
+
+    async def contextualize_query(
+        self,
+        question: str,
+        chat_history: Sequence[tuple[str, str]],
+    ) -> str:
+        """Rewrite a follow-up question into a standalone search query using recent history."""
+        clean_question = question.strip()
+        if not clean_question or not chat_history or not self._providers:
+            return clean_question
+
+        history_text = "\n".join(
+            f"{role.upper()}: {msg.strip()}" for role, msg in chat_history if msg.strip()
+        )
+        if not history_text:
+            return clean_question
+
+        sys_inst = (
+            "Rewrite the student's follow-up question as a concise standalone textbook search "
+            "query using the conversation history. Preserve technical terms, names, and module "
+            "clues. Output ONLY the rewritten query text."
+        )
+        usr_inst = f"Conversation history:\n{history_text}\n\nFollow-up question: {clean_question}"
+        timeout = min(self._settings.llm_timeout_seconds, 5.0)
+
+        for ep in self._providers:
+            if not self._breakers[ep.name].allow_request():
+                continue
+            try:
+                if ep.name == "gemini":
+                    url = (
+                        "https://generativelanguage.googleapis.com/v1beta/models/"
+                        f"{ep.model}:generateContent"
+                    )
+                    payload: dict[str, Any] = {
+                        "systemInstruction": {"parts": [{"text": sys_inst}]},
+                        "contents": [{"role": "user", "parts": [{"text": usr_inst}]}],
+                    }
+                    headers = {"x-goog-api-key": ep.api_key}
+                    resp = await self._http_client.post(
+                        url, json=payload, headers=headers, timeout=timeout
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                    rewritten = str(body["candidates"][0]["content"]["parts"][0]["text"]).strip()
+                else:
+                    url = GROQ_CHAT_URL if ep.name == "groq" else OPENROUTER_CHAT_URL
+                    payload = {
+                        "model": ep.model,
+                        "messages": [
+                            {"role": "system", "content": sys_inst},
+                            {"role": "user", "content": usr_inst},
+                        ],
+                        "temperature": 0.0,
+                    }
+                    headers = {
+                        "Authorization": f"Bearer {ep.api_key}",
+                        "Content-Type": "application/json",
+                    }
+                    resp = await self._http_client.post(
+                        url, json=payload, headers=headers, timeout=timeout
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                    rewritten = str(body["choices"][0]["message"]["content"]).strip()
+
+                if rewritten:
+                    return rewritten[:500]
+            except Exception:
+                continue
+
+        return clean_question

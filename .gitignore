@@ -48,4 +48,8 @@ node_modules/
 chroma_db/
 data/eval_ablation.json
 data/eval_results.json
+frontend/node_modules/
+frontend/.next/
+frontend/.env.local
+
 
