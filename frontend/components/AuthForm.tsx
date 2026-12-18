@@ -5,6 +5,9 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { BookOpen, Eye, EyeOff, Loader2, ShieldCheck } from "lucide-react";
 
+import { ThemeToggle } from "@/components/ThemeToggle";
+import { CURRICULUM_MODULES } from "@/lib/curriculum";
+
 type AuthFormProps = {
   mode: "login" | "register";
 };
@@ -18,8 +21,8 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [submitting, setSubmitting] = useState(false);
 
   const isRegister = mode === "register";
-  const heading = isRegister ? "Create Student Account" : "Sign In to Tutor";
-  const submitLabel = isRegister ? "Create account" : "Sign in";
+  const heading = isRegister ? "Create Student Account" : "Sign In to Research Workbench";
+  const submitLabel = isRegister ? "Create student account" : "Sign in to workbench";
 
   const handleSubmit = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -64,142 +67,223 @@ export function AuthForm({ mode }: AuthFormProps) {
   };
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center bg-slate-950 px-4 py-10">
-      <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/90 p-7 shadow-2xl shadow-black/50">
-        <div className="mb-6 flex items-center gap-3">
-          <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400">
-            <BookOpen className="h-5 w-5" aria-hidden="true" />
-          </div>
-          <div>
-            <p className="text-xs font-semibold uppercase tracking-wider text-emerald-400">
-              MoSHE Freshman Tutor
+    <div className="min-h-screen bg-[var(--paper-canvas)] text-[var(--ink-primary)]">
+      <a href="#auth-main" className="skip-link">
+        Skip to authentication form
+      </a>
+
+      <header className="flex min-h-14 items-center justify-between border-b border-[var(--border-hairline)] px-4 py-2 sm:px-8">
+        <Link href="/" className="inline-flex items-center gap-2">
+          <BookOpen className="h-4 w-4 text-[var(--accent-terracotta)]" aria-hidden="true" />
+          <span className="font-serif text-base font-semibold tracking-tight text-[var(--ink-primary)]">
+            Freshman Modules Reader
+          </span>
+        </Link>
+        <ThemeToggle />
+      </header>
+
+      <main
+        id="auth-main"
+        className="mx-auto grid max-w-6xl gap-8 px-4 py-10 sm:px-8 lg:grid-cols-12 lg:items-start lg:gap-12 lg:py-16"
+      >
+        {/* Left Academic Folio Column */}
+        <section aria-label="Curriculum overview" className="space-y-6 lg:col-span-7">
+          <div className="border-b border-[var(--border-hairline)] pb-6">
+            <p className="font-mono text-xs font-medium uppercase tracking-widest text-[var(--accent-terracotta)]">
+              Ethiopian University Press · Research Edition
             </p>
-            <h1 className="text-xl font-semibold text-slate-50">{heading}</h1>
+            <h1 className="mt-2 font-serif text-3xl font-semibold tracking-tight text-[var(--ink-primary)] sm:text-4xl">
+              Grounded Textbook Study with Verified Page Citations
+            </h1>
+            <p className="mt-3 max-w-[60ch] text-sm leading-relaxed text-[var(--ink-muted)]">
+              Retrieve answers exclusively across 678 structure-aware passages from the four official
+              MoSHE freshman modules, backed by hybrid pgvector + FTS search, printed page spans,
+              and persistent session archives.
+            </p>
           </div>
-        </div>
 
-        {errorMessage && (
-          <div
-            role="alert"
-            aria-live="assertive"
-            className="mb-5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-200"
+          <div className="grid gap-3 sm:grid-cols-2">
+            {CURRICULUM_MODULES.map((mod) => (
+              <div
+                key={mod.id}
+                className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-card)] p-4"
+              >
+                <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <span className="font-semibold text-[var(--accent-terracotta)]">{mod.code}</span>
+                  <span className="text-[var(--ink-muted)]">{mod.chunksCount} passages</span>
+                </div>
+                <h2 className="mt-1.5 font-serif text-base font-semibold text-[var(--ink-primary)]">
+                  {mod.title}
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--ink-muted)]">
+                  {mod.summary}
+                </p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Right Auth Panel */}
+        <section
+          aria-labelledby="auth-form-heading"
+          className="rounded-2xl border border-[var(--border-hairline)] bg-[var(--paper-card)] p-6 shadow-sm sm:p-7 lg:col-span-5"
+        >
+          <p className="font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--accent-terracotta)]">
+            {isRegister ? "New Student Folio" : "Scholar Sign-In"}
+          </p>
+          <h2
+            id="auth-form-heading"
+            className="mt-1 font-serif text-2xl font-semibold tracking-tight text-[var(--ink-primary)]"
           >
-            {errorMessage}
-          </div>
-        )}
+            {heading}
+          </h2>
+          <p className="mt-1.5 text-xs text-[var(--ink-muted)]">
+            Session credentials stay inside an <code className="font-mono">HttpOnly</code> cookie.
+          </p>
 
-        <form onSubmit={handleSubmit} className="space-y-4" noValidate>
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="auth-email" className="text-sm font-medium text-slate-200">
-              Email address <span aria-hidden="true" className="text-rose-400">*</span>
-            </label>
-            <input
-              id="auth-email"
-              name="email"
-              type="email"
-              autoComplete="email"
-              autoCorrect="off"
-              autoCapitalize="none"
-              spellCheck={false}
-              required
-              value={email}
-              onChange={(e) => {
-                setEmail(e.target.value);
-                if (errorMessage) {
-                  setErrorMessage(null);
-                }
-              }}
-              placeholder="student@aau.edu.et"
-              className="min-h-11 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-base text-slate-100 placeholder:text-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
-            />
-          </div>
+          {errorMessage && (
+            <div
+              id="auth-error-summary"
+              role="alert"
+              aria-live="assertive"
+              className="mt-5 rounded-lg border border-[var(--accent-terracotta)]/45 bg-[var(--accent-terracotta-soft)] px-3.5 py-2.5 text-sm text-[var(--ink-primary)]"
+            >
+              {errorMessage}
+            </div>
+          )}
 
-          <div className="flex flex-col gap-1.5">
-            <label htmlFor="auth-password" className="text-sm font-medium text-slate-200">
-              Password <span aria-hidden="true" className="text-rose-400">*</span>
-            </label>
-            {isRegister && (
-              <span id="password-hint" className="text-xs text-slate-400">
-                Use at least 8 characters. Session JWT stays securely in an HttpOnly cookie.
-              </span>
-            )}
-            <div className="relative flex items-center">
+          <form
+            onSubmit={handleSubmit}
+            aria-labelledby="auth-form-heading"
+            className="mt-5 space-y-4"
+            noValidate
+          >
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="auth-email" className="text-sm font-medium text-[var(--ink-primary)]">
+                Email address <span aria-hidden="true" className="text-[var(--accent-terracotta)]">*</span>
+              </label>
               <input
-                id="auth-password"
-                name="password"
-                type={showPassword ? "text" : "password"}
-                autoComplete={isRegister ? "new-password" : "current-password"}
-                minLength={isRegister ? 8 : 1}
+                id="auth-email"
+                name="email"
+                type="email"
+                autoComplete="email"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
                 required
-                aria-describedby={isRegister ? "password-hint" : undefined}
-                value={password}
+                aria-invalid={errorMessage ? "true" : undefined}
+                aria-describedby={errorMessage ? "auth-error-summary" : undefined}
+                value={email}
                 onChange={(e) => {
-                  setPassword(e.target.value);
+                  setEmail(e.target.value);
                   if (errorMessage) {
                     setErrorMessage(null);
                   }
                 }}
-                className="min-h-11 w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pl-3.5 pr-11 text-base text-slate-100 placeholder:text-slate-500 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-400"
+                placeholder="student@aau.edu.et"
+                className="min-h-11 rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-canvas)] px-3.5 py-2 text-base text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)]"
               />
-              <button
-                type="button"
-                aria-pressed={showPassword}
-                aria-label={showPassword ? "Hide password" : "Show password"}
-                onClick={() => setShowPassword((prev) => !prev)}
-                className="absolute right-2 flex h-9 w-9 items-center justify-center rounded-md text-slate-400 hover:bg-slate-800 hover:text-slate-200 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
-              >
-                {showPassword ? (
-                  <EyeOff className="h-4 w-4" aria-hidden="true" />
-                ) : (
-                  <Eye className="h-4 w-4" aria-hidden="true" />
-                )}
-              </button>
             </div>
-          </div>
 
-          <button
-            type="submit"
-            disabled={submitting}
-            className="mt-2 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-60 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-300"
-          >
-            {submitting ? (
+            <div className="flex flex-col gap-1.5">
+              <label
+                htmlFor="auth-password"
+                className="text-sm font-medium text-[var(--ink-primary)]"
+              >
+                Password <span aria-hidden="true" className="text-[var(--accent-terracotta)]">*</span>
+              </label>
+              {isRegister && (
+                <span id="password-hint" className="text-xs text-[var(--ink-muted)]">
+                  Minimum 8 characters required for student registration.
+                </span>
+              )}
+              <div className="relative flex items-center">
+                <input
+                  id="auth-password"
+                  name="password"
+                  type={showPassword ? "text" : "password"}
+                  autoComplete={isRegister ? "new-password" : "current-password"}
+                  minLength={isRegister ? 8 : 1}
+                  required
+                  aria-invalid={errorMessage ? "true" : undefined}
+                  aria-describedby={
+                    isRegister
+                      ? errorMessage
+                        ? "password-hint auth-error-summary"
+                        : "password-hint"
+                      : errorMessage
+                        ? "auth-error-summary"
+                        : undefined
+                  }
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (errorMessage) {
+                      setErrorMessage(null);
+                    }
+                  }}
+                  className="min-h-11 w-full rounded-lg border border-[var(--border-hairline)] bg-[var(--paper-canvas)] py-2 pl-3.5 pr-11 text-base text-[var(--ink-primary)]"
+                />
+                <button
+                  type="button"
+                  aria-pressed={showPassword}
+                  aria-label={showPassword ? "Hide password" : "Show password"}
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  className="absolute right-1.5 inline-flex min-h-9 min-w-9 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--paper-hover)] hover:text-[var(--ink-primary)]"
+                >
+                  {showPassword ? (
+                    <EyeOff className="h-4 w-4" aria-hidden="true" />
+                  ) : (
+                    <Eye className="h-4 w-4" aria-hidden="true" />
+                  )}
+                </button>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              className="mt-2 flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent-terracotta)] px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-[var(--accent-terracotta-hover)] disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {submitting ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  <span>Verifying…</span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                  <span>{submitLabel}</span>
+                </>
+              )}
+            </button>
+          </form>
+
+          <p className="mt-6 border-t border-[var(--border-hairline)] pt-4 text-center text-xs text-[var(--ink-muted)]">
+            {isRegister ? (
               <>
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                <span>Processing...</span>
+                Already registered?{" "}
+                <Link
+                  href="/login"
+                  className="font-semibold text-[var(--accent-cobalt)] underline-offset-4 hover:underline"
+                >
+                  Sign in to workbench
+                </Link>
               </>
             ) : (
               <>
-                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
-                <span>{submitLabel}</span>
+                Need an account?{" "}
+                <Link
+                  href="/register"
+                  className="font-semibold text-[var(--accent-cobalt)] underline-offset-4 hover:underline"
+                >
+                  Create a student account
+                </Link>
               </>
             )}
-          </button>
-        </form>
-
-        <p className="mt-6 text-center text-sm text-slate-400">
-          {isRegister ? (
-            <>
-              Already registered?{" "}
-              <Link
-                href="/login"
-                className="font-medium text-emerald-400 underline-offset-4 hover:underline"
-              >
-                Sign in
-              </Link>
-            </>
-          ) : (
-            <>
-              New to the tutor?{" "}
-              <Link
-                href="/register"
-                className="font-medium text-emerald-400 underline-offset-4 hover:underline"
-              >
-                Create a student account
-              </Link>
-            </>
-          )}
-        </p>
-      </div>
-    </main>
+          </p>
+        </section>
+      </main>
+    </div>
   );
 }
