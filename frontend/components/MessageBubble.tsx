@@ -2,27 +2,39 @@
 
 import { useState } from "react";
 import ReactMarkdown from "react-markdown";
-import { BookOpen, Check, ThumbsDown, ThumbsUp, User as UserIcon } from "lucide-react";
+import {
+  AlertTriangle,
+  BookMarked,
+  Check,
+  CheckCircle2,
+  ShieldAlert,
+  ThumbsDown,
+  ThumbsUp,
+} from "lucide-react";
 
-import { CitationDrawer } from "@/components/CitationDrawer";
-import type {
-  CitationData,
-  GenerationTelemetry,
-  RetrievalTelemetry,
-  RetrievedBlock,
-  TutorUIMessage,
-} from "@/lib/types";
+import {
+  extractMessageEvidence,
+  formatPageNumberList,
+  getModuleDisplayName,
+  transformInlineCitationsForMarkdown,
+} from "@/lib/curriculum";
+import type { TutorUIMessage } from "@/lib/types";
 
 type MessageBubbleProps = {
   message: TutorUIMessage;
+  precedingQuestion: string;
   sessionId: string | null;
+  isInspected: boolean;
+  onInspectTurn: (messageId: string, chunkId?: string) => void;
 };
 
-function renderMarkdownWithChunkChips(rawText: string): string {
-  return rawText.replace(/\[chunk_id=([A-Za-z0-9_-]+)\]/g, "`[chunk:$1]`");
-}
-
-export function MessageBubble({ message, sessionId }: MessageBubbleProps) {
+export function MessageBubble({
+  message,
+  precedingQuestion,
+  sessionId,
+  isInspected,
+  onInspectTurn,
+}: MessageBubbleProps) {
   const [feedbackRating, setFeedbackRating] = useState<-1 | 1 | null>(null);
   const [feedbackSaving, setFeedbackSaving] = useState(false);
 
@@ -31,28 +43,36 @@ export function MessageBubble({ message, sessionId }: MessageBubbleProps) {
     .map((p) => p.text)
     .join("");
 
-  let blocks: RetrievedBlock[] = [];
-  let retrievalTelemetry: RetrievalTelemetry | null = null;
-  let citations: Partial<CitationData> | null = null;
-  let generationTelemetry: GenerationTelemetry | null = null;
-  let traceId: string | null = null;
-
-  for (const part of message.parts) {
-    if (part.type === "data-retrieval") {
-      blocks = part.data.blocks ?? [];
-      retrievalTelemetry = part.data.telemetry ?? null;
-      if (part.data.trace_id) {
-        traceId = part.data.trace_id;
-      }
-    } else if (part.type === "data-citations") {
-      citations = part.data;
-    } else if (part.type === "data-telemetry") {
-      generationTelemetry = part.data.generation_telemetry;
-      if (part.data.trace_id) {
-        traceId = part.data.trace_id;
-      }
-    }
+  if (message.role === "user") {
+    return (
+      <div className="pt-4">
+        <div className="rounded-xl border border-[var(--border-hairline)] bg-[var(--paper-rail)] px-4 py-3">
+          <p className="mb-1 font-mono text-[11px] font-medium uppercase tracking-wider text-[var(--accent-terracotta)]">
+            Inquiry
+          </p>
+          <p className="font-serif text-lg font-medium leading-snug text-[var(--ink-primary)]">
+            {textParts}
+          </p>
+        </div>
+      </div>
+    );
   }
+
+  const evidence = extractMessageEvidence(message, precedingQuestion);
+  const { citations, retrievalTelemetry, generationTelemetry, traceId, entries, ordinalByChunkId } =
+    evidence;
+
+  const isRefused = citations?.refused === true;
+  const isVerified = citations?.citation_verified === true;
+  const isDegraded =
+    retrievalTelemetry?.degraded === true ||
+    generationTelemetry?.degraded_mode === "retrieval_only_fallback";
+
+  const moduleDisplay =
+    citations?.module && citations.module !== "Unknown"
+      ? getModuleDisplayName(citations.module)
+      : null;
+  const pageListLabel = formatPageNumberList(citations?.page_numbers);
 
   const handleFeedback = async (rating: -1 | 1) => {
     if (!traceId || feedbackSaving || feedbackRating !== null) {
@@ -77,33 +97,123 @@ export function MessageBubble({ message, sessionId }: MessageBubbleProps) {
     }
   };
 
-  if (message.role === "user") {
-    return (
-      <div className="flex justify-end">
-        <div className="flex max-w-2xl items-start gap-2.5 rounded-2xl rounded-tr-sm border border-emerald-500/30 bg-emerald-500/15 px-4 py-3 text-sm text-slate-100">
-          <p className="whitespace-pre-wrap leading-relaxed">{textParts}</p>
-          <UserIcon className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" aria-hidden="true" />
-        </div>
-      </div>
-    );
-  }
-
-  const processedText = renderMarkdownWithChunkChips(textParts);
+  const markdownBody = transformInlineCitationsForMarkdown(textParts, ordinalByChunkId);
 
   return (
-    <div className="flex justify-start">
-      <div className="w-full max-w-3xl rounded-2xl rounded-tl-sm border border-slate-800 bg-slate-900/85 p-4 text-sm text-slate-100 shadow-lg shadow-black/20">
-        <div className="mb-2 flex items-center justify-between gap-2 text-xs text-slate-400">
-          <span className="inline-flex items-center gap-1.5 font-medium text-emerald-400">
-            <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-            Academic Tutor
-          </span>
+    <article
+      aria-label="Study note answer"
+      className={`border-b border-[var(--border-hairline)] pb-6 transition ${
+        isInspected ? "border-l-2 border-l-[var(--accent-terracotta)] pl-4" : "pl-0"
+      }`}
+    >
+      {/* Editorial Markdown Study Note */}
+      <div className="academic-prose">
+        <ReactMarkdown
+          components={{
+            a({ href, children }) {
+              if (href && href.startsWith("#cite-")) {
+                const chunkId = href.slice("#cite-".length);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onInspectTurn(message.id, chunkId)}
+                    aria-label={`Inspect textbook source ${String(children)} (${chunkId})`}
+                    className="mx-0.5 inline-flex -translate-y-0.5 items-center rounded border border-[var(--accent-terracotta)]/40 bg-[var(--accent-terracotta-soft)] px-1.5 py-0.5 font-mono text-[11px] font-semibold leading-none text-[var(--accent-terracotta)] transition hover:bg-[var(--accent-terracotta)] hover:text-white"
+                  >
+                    {children}
+                  </button>
+                );
+              }
+              return (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[var(--accent-cobalt)] underline underline-offset-2"
+                >
+                  {children}
+                </a>
+              );
+            },
+            code({ children, className }) {
+              if (className) {
+                return <code className={className}>{children}</code>;
+              }
+              return (
+                <code className="rounded bg-[var(--paper-rail)] px-1.5 py-0.5 font-mono text-[0.85em] text-[var(--ink-primary)]">
+                  {children}
+                </code>
+              );
+            },
+          }}
+        >
+          {markdownBody}
+        </ReactMarkdown>
+      </div>
+
+      {/* Quiet Structured Study Note Footer */}
+      <footer className="mt-4 flex flex-wrap items-center justify-between gap-2.5 pt-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          {isRefused ? (
+            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-terracotta)]/35 bg-[var(--accent-terracotta-soft)] px-2 py-1 font-medium text-[var(--accent-terracotta)]">
+              <ShieldAlert className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Insufficient Textbook Evidence</span>
+            </span>
+          ) : isVerified ? (
+            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-pine)]/35 bg-[var(--accent-pine-soft)] px-2 py-1 font-medium text-[var(--accent-pine)]">
+              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Verified Grounding</span>
+            </span>
+          ) : null}
+
+          {isDegraded && (
+            <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-amber)]/35 bg-[var(--accent-amber-soft)] px-2 py-1 font-medium text-[var(--accent-amber)]">
+              <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>
+                {generationTelemetry?.degraded_mode === "retrieval_only_fallback"
+                  ? "Retrieval Excerpts Fallback"
+                  : "Lexical Fallback"}
+              </span>
+            </span>
+          )}
+
+          {moduleDisplay && (
+            <span className="font-medium text-[var(--ink-muted)]">
+              {moduleDisplay}
+              {pageListLabel ? ` · ${pageListLabel}` : ""}
+            </span>
+          )}
+
+          {citations?.confidence && (
+            <span className="font-mono text-[11px] text-[var(--ink-muted)]">
+              · {citations.confidence} confidence
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {(entries.length > 0 || citations !== null || generationTelemetry !== null) && (
+            <button
+              type="button"
+              onClick={() => onInspectTurn(message.id)}
+              aria-pressed={isInspected}
+              className={`inline-flex min-h-8 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
+                isInspected
+                  ? "border-[var(--accent-terracotta)] bg-[var(--accent-terracotta-soft)] text-[var(--accent-terracotta)]"
+                  : "border-[var(--border-hairline)] bg-[var(--paper-card)] text-[var(--ink-primary)] hover:bg-[var(--paper-hover)]"
+              }`}
+            >
+              <BookMarked className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sources ({entries.length})</span>
+            </button>
+          )}
+
           {traceId && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-1">
               {feedbackRating !== null ? (
-                <span className="inline-flex items-center gap-1 text-emerald-300">
+                <span className="inline-flex items-center gap-1 px-1.5 text-xs font-medium text-[var(--accent-pine)]">
                   <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                  Recorded
+                  <span>Recorded</span>
                 </span>
               ) : (
                 <>
@@ -111,8 +221,8 @@ export function MessageBubble({ message, sessionId }: MessageBubbleProps) {
                     type="button"
                     disabled={feedbackSaving}
                     onClick={() => void handleFeedback(1)}
-                    aria-label="Mark answer helpful"
-                    className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-emerald-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-emerald-400"
+                    aria-label="Mark study note helpful"
+                    className="inline-flex min-h-8 min-w-8 items-center justify-center rounded-md border border-transparent text-[var(--ink-muted)] hover:border-[var(--border-hairline)] hover:bg-[var(--paper-card)] hover:text-[var(--accent-pine)]"
                   >
                     <ThumbsUp className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -120,8 +230,8 @@ export function MessageBubble({ message, sessionId }: MessageBubbleProps) {
                     type="button"
                     disabled={feedbackSaving}
                     onClick={() => void handleFeedback(-1)}
-                    aria-label="Mark answer unhelpful"
-                    className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-rose-300 focus-visible:outline focus-visible:outline-2 focus-visible:outline-rose-400"
+                    aria-label="Mark study note unhelpful"
+                    className="inline-flex min-h-8 min-w-8 items-center justify-center rounded-md border border-transparent text-[var(--ink-muted)] hover:border-[var(--border-hairline)] hover:bg-[var(--paper-card)] hover:text-[var(--accent-terracotta)]"
                   >
                     <ThumbsDown className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -130,38 +240,7 @@ export function MessageBubble({ message, sessionId }: MessageBubbleProps) {
             </div>
           )}
         </div>
-
-        <div className="academic-prose text-slate-100">
-          <ReactMarkdown
-            components={{
-              code({ children, className }) {
-                const raw = String(children).trim();
-                if (!className && raw.startsWith("[chunk:") && raw.endsWith("]")) {
-                  return (
-                    <span className="mx-0.5 inline-flex items-center rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-300">
-                      {raw.slice(1, -1)}
-                    </span>
-                  );
-                }
-                return (
-                  <code className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-xs text-amber-200">
-                    {children}
-                  </code>
-                );
-              },
-            }}
-          >
-            {processedText}
-          </ReactMarkdown>
-        </div>
-
-        <CitationDrawer
-          blocks={blocks}
-          citations={citations}
-          retrievalTelemetry={retrievalTelemetry}
-          generationTelemetry={generationTelemetry}
-        />
-      </div>
-    </div>
+      </footer>
+    </article>
   );
 }
