@@ -1,22 +1,26 @@
-# Freshman Modules RAG Tutor
+# Freshman Modules RAG Workbench
 
-[![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
+> **Live Web App:** **[freshman-modules-rag.vercel.app](https://freshman-modules-rag.vercel.app)**  
+> *(Hosted on Vercel Hobby + Render Free Docker + Neon Serverless Postgres; the first request after idle wakes the API container automatically via `/api/health` warm-up polling.)*
+
+[![Next.js 16](https://img.shields.io/badge/Frontend-Next.js%2016%20%2B%20Vercel%20AI%20SDK-000000.svg)](https://nextjs.org/)
 [![FastAPI](https://img.shields.io/badge/API-FastAPI%20Async-009688.svg)](https://fastapi.tiangolo.com/)
 [![Neon pgvector](https://img.shields.io/badge/Vector%20%2B%20FTS-Neon%20pgvector-00e599.svg)](https://neon.tech/)
-[![Google Gemini](https://img.shields.io/badge/Embeddings%20%26%20LLM-Gemini%20%7C%20Groq%20%7C%20OpenRouter-orange.svg)](https://ai.google.dev/)
+[![Python 3.12+](https://img.shields.io/badge/python-3.12+-3776AB.svg)](https://www.python.org/downloads/)
+[![Google Gemini](https://img.shields.io/badge/LLM%20Gateway-Gemini%20%7C%20Groq%20%7C%20OpenRouter-E06D58.svg)](https://ai.google.dev/)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 
-A production-oriented Retrieval-Augmented Generation (RAG) API and curriculum assistant engineered for Ethiopian university freshman students. It delivers grounded answers with **verified chunk-level and page-level citations** across four Ministry of Science and Higher Education (MoSHE) freshman textbooks stored in **Neon Postgres (`pgvector` + `tsvector`)**.
+A full-stack, production-hardened **Retrieval-Augmented Generation (RAG) Research Workbench** built for Ethiopian university freshman students. It streams answers strictly grounded in **four official Ministry of Science and Higher Education (MoSHE) textbooks** (`678` structure-aware chunks in **Neon Postgres `pgvector` + `tsvector`**), enforces **deterministic chunk and printed-page citation verification**, and fits within a **<= 512 MB RAM zero-cost container budget**.
 
 ---
 
-## Curricula Indexed (678 Structure-Aware Chunks)
+## Why This Project Stands Out
 
-Deterministic Stage 1 (`src/load.py`) + Stage 2 (`src/chunk.py` via `tiktoken` `cl100k_base`) ingestion produces **678 structure-aware, token-bounded chunks** across `data/processed/*.json`:
-- **Emerging Technologies** (`emerging_technologies`): 92 chunks
-- **History of Ethiopia and the Horn** (`history`): 197 chunks
-- **Logic and Critical Thinking** (`logic`): 221 chunks
-- **General Physics** (`physics`): 168 chunks
+- **Single-Round-Trip Hybrid Search + SQL ACLs:** Combines `pgvector` HNSW cosine similarity (`<=>`), strict `websearch_to_tsquery` FTS, short-circuited `OR` `to_tsquery` fallback, `SET LOCAL hnsw.iterative_scan = 'relaxed_order'`, and role-based document ACLs (`allowed_roles &&`) inside one Postgres CTE (`src/hybrid_sql.py`), with automatic lexical-only fallback during embedding outages.
+- **3-Pane Editorial Research Workbench:** Next.js 16 App Router + React 19 + Vercel AI SDK (`createUIMessageStream` / `useChat`) translates FastAPI SSE streams into clickable inline `[1]` superscript citations synced to a collapsible Evidence Inspector & retrieval telemetry drawer (`frontend/`), supporting **Archival Paper** (light) and **Night Library** (dark) themes.
+- **Zero-Bloat Multi-Provider Gateway (`<= 512 MB RAM`):** Pure `httpx.AsyncClient` failover (`Gemini -> Groq -> OpenRouter`) with per-provider `CircuitBreaker`, `400` fail-fast, jittered retries, and extractive `retrieval_only_fallback` on total provider outage—avoiding PyTorch/ONNX or heavy orchestration bloat.
+- **Defense-in-Depth Security & Budget Controls:** Stdlib HS256 JWT in `HttpOnly` cookies, salted `scrypt` password hashing, `403` self-escalation guards on `/auth/register`, XML `<context>` sandboxing, PII scrubbing, full-buffer streaming canary leak detection, `CitationVerifier` repair retries, per-user RPM limits, UTC daily token quotas (`429`), and role/session-scoped caching.
+- **Rigorous Verification & Measured Retrieval Ablation:** Protected by `77` offline `pytest` tests, strict `mypy` (`43` files), `ruff`, Next.js `eslint`/`tsc`/`build` CI gates, a `65`-case stratified evaluation harness, and live Neon retrieval ablation measurements.
 
 ---
 
@@ -24,46 +28,59 @@ Deterministic Stage 1 (`src/load.py`) + Stage 2 (`src/chunk.py` via `tiktoken` `
 
 ```mermaid
 flowchart TD
-    subgraph Offline ["1. Ingestion, Chunking & Indexing"]
-        PDF["4 Textbook PDFs (data/raw)"] --> Load["Stage 1: src/load.py<br/>PyMuPDF + Quality Flags + Optional Gemini Vision"]
-        Load --> Chunk["Stage 2: src/chunk.py<br/>Structure-Aware tiktoken Chunker (678 Chunks)<br/>Prev/Next Links & Table Protection"]
-        Chunk --> Embed["Stage 3: src/embeddings.py & src/index.py<br/>L2-Normalized Gemini Embedding (1536 dims)<br/>Embed-Before-Delete ACID Sync"]
-        Embed --> Neon[("Neon Postgres<br/>chunks (HNSW + GIN + ACLs)<br/>users / chat_sessions / user_token_usage")]
+    subgraph Offline ["1. Offline Ingestion, Chunking & Indexing (Stages 1–3)"]
+        PDF["4 MoSHE Textbook PDFs (data/raw)"] --> Load["Stage 1: src/load.py<br/>PyMuPDF + Quality Flags + Optional Vision Remediation"]
+        Load --> Chunk["Stage 2: src/chunk.py<br/>Structure-Aware tiktoken Chunker (678 Chunks)<br/>Prev/Next Chapter Links & Table Protection"]
+        Chunk --> Embed["Stage 3: src/embeddings.py & src/index.py<br/>1536-dim L2-Normalized Gemini Embeddings<br/>Embed-Before-Delete ACID Sync"]
+        Embed --> Neon[("Neon Serverless Postgres<br/>chunks (HNSW + GIN + ACLs)<br/>users / chat_sessions / user_token_usage")]
     end
 
-    subgraph Runtime ["2. Next.js UI, Auth, Hybrid Retrieval & Multi-Provider Gateway"]
-        FE["Next.js App Router + Vercel AI SDK (frontend/)<br/>HttpOnly rag_token -> /api/chat Route Handler"] --> Req["FastAPI (/auth/*, /sessions/*, /retrieve, /query/stream)"]
-        Req --> InGuard["JWT Auth + SQL Role ACLs + Per-User Budgets + Input Guardrails"]
-        InGuard --> CTE["Stage 4: Single-CTE Postgres Hybrid Search<br/>Dense HNSW (<=>) + Strict & OR FTS + allowed_roles -> RRF"]
+    subgraph Runtime ["2. Web Client, Auth & Streaming RAG Pipeline (Stages 4–6)"]
+        UI["Next.js 16 + Vercel AI SDK (frontend/)<br/>Archival Paper & Night Library UI"] -->|"HttpOnly rag_token -> /api/chat"| API["FastAPI (/auth/*, /sessions/*, /retrieve, /query/stream)"]
+        API --> Auth["JWT Auth + Per-User TokenBucket + Daily Token Budget (429)"]
+        Auth --> InGuard["Input Guardrails + PII Scrub + Query Contextualizer"]
+        InGuard --> CTE["Stage 4: Single-CTE Postgres Hybrid Search + SQL ACLs<br/>Dense HNSW + Strict & OR FTS + allowed_roles && -> RRF"]
         CTE --> Assemble["Optional Hosted Rerank -> Jaccard Dedup -> ACL Neighbor Merge"]
         Assemble --> Gate{"Pre-Refusal Gate<br/>(0 LLM tokens if empty / low_confidence)"}
         Gate -- Pass --> Cache["Role- & Session-Scoped InMemoryTTLCache"]
-        Cache -- Miss --> GW["Stage 5: Pure httpx LLMGateway<br/>Gemini -> Groq -> OpenRouter + Circuit Breaker + Fallback"]
-        GW --> Verifier["CitationVerifier + Canary Scan + Turn/Token Persistence"]
-        Verifier --> Obs["JSON Logs + Non-Blocking Langfuse Traces"]
+        Cache -- Miss --> GW["Stage 5: Pure httpx LLMGateway<br/>Gemini -> Groq -> OpenRouter + Circuit Breaker"]
+        GW --> Verifier["CitationVerifier + Streaming Canary Scan + Turn Persistence"]
+        Verifier --> Obs["JSON Telemetry Logs + Non-Blocking Langfuse Traces"]
     end
 ```
 
-See [docs/architecture.md](docs/architecture.md) for the full Architecture Decision Record (ADR) and [docs/runbook.md](docs/runbook.md) for the operational runbook.
+Deep dives: [Architecture Decision Record (ADR)](docs/architecture.md) · [Operational Runbook](docs/runbook.md)
 
 ---
 
-## Key Engineering Highlights
+## Indexed Corpus & Empirical Benchmarks
 
-- **Production Web Frontend, Auth & Multi-Turn Sessions:** Next.js App Router + TypeScript workspace (`frontend/`) translating FastAPI SSE streams via Vercel AI SDK `createUIMessageStream` (`useChat`), paired with `HttpOnly` JWT cookies, role-based SQL `allowed_roles &&` document ACLs, persistent Postgres `chat_sessions`/`chat_messages`, and per-user RPM + daily token budget enforcement.
-- **Single-Round-Trip Hybrid Search + RRF:** Combines pgvector HNSW cosine distance (`<=>`), strict `websearch_to_tsquery` FTS, and short-circuited `OR` `to_tsquery` fallback inside one CTE (`src/hybrid_sql.py`), plus `SET LOCAL hnsw.iterative_scan = 'relaxed_order'` on B-tree filtered queries and lexical-only outage fallback.
-- **Bidirectional Neighbor Expansion & Span Merging:** Preserves chapter boundaries via `prev_chunk_id`/`next_chunk_id` links (`src/rag_context.py`), prunes non-adjacent near-duplicates with 3-gram Jaccard filtering, and merges contiguous chunks into cohesive citation spans.
-- **Zero-Weight Multi-Provider Gateway:** Shared `httpx.AsyncClient` failover (`Gemini -> Groq -> OpenRouter`) with `CircuitBreaker`, `400` fail-fast, jittered retries, extractive `retrieval_only_fallback` on total provider outage, and staged SSE streaming (`retrieval -> delta -> citations -> done`).
-- **Defense-in-Depth Guardrails:** XML `<context>` sandboxing, Sandwich Defense reminder, PII redaction, injection screening (`sanitize`/`block`), canary leak detection with full-buffer prefix scanning during streaming, and deterministic `CitationVerifier` stripping phantom chunks/pages.
-- **Split CI Evaluation & Regression Gates:** 65-case stratified dataset (`data/eval_dataset.json`) across `direct_fact`, `multi_chunk`, `filtered`, `unanswerable`, and `adversarial_injection`, evaluated via `src/evaluate.py` and `src/eval_metrics.py` with per-slice thresholds and Cohen's Kappa judge-human calibration.
+### 1. Indexed Textbooks (`CHUNKER_VERSION=2.0.0`, `678` Chunks)
 
----
+| Module ID | Course Title | Indexed Chunks | Domain Coverage |
+| :--- | :--- | :---: | :--- |
+| `history` | History of Ethiopia & the Horn | 197 | Early state formation, Solomonic era, Gadaa system, modern treaty history |
+| `physics` | General Physics | 168 | Mechanics, fluid statics, thermodynamics, circuits, semiconductor junctions |
+| `logic` | Logic & Critical Thinking | 221 | Deductive/inductive validity, informal fallacies, definitions, burden of proof |
+| `emerging_technologies` | Emerging Technologies | 92 | IR 4.0 cyber-physical systems, Big Data value chain, AI, IoT, AR/VR, blockchain |
 
-## Evaluation Status
+### 2. Measured Live Retrieval Ablation (Neon Postgres, `k=5`, `49` Answerable Cases, `$0` LLM Cost)
 
-Live evaluation against Neon Postgres and live LLM endpoints is configured via `uv run python -m src.evaluate --mode live --fail-on-regression` (weekly + manual dispatch in [.github/workflows/ci.yml](.github/workflows/ci.yml)).
+Executed against live Neon Postgres (`models/gemini-embedding-001`, `1536` dims) via `uv run python -m src.evaluate --mode ablation`:
 
-> *Pending live run against Neon DB:* Aggregate and slice numbers in [docs/architecture.md](docs/architecture.md) will be updated with measured metrics once executed with production `DATABASE_URL` and `GEMINI_API_KEY` secrets. Offline CI continuously validates dataset integrity, slice balance, and regression gate math across all **65** test cases (`--mode offline --fail-on-regression`).
+| Pipeline Variant | Recall@5 | MRR | Context Precision | Postgres DB p50 / p95 | Outcomes (`n=49`) |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Dense-Only Baseline** | **100.0%** | **0.840** | **0.685** | 1010.6 / 1257.7 ms | 9 dense wins, 37 ties |
+| **Hybrid RRF (default `w_lex=1.0`, no reranker)** | **100.0%** | 0.769 | 0.570 | 998.4 / 1264.7 ms | 3 hybrid wins (`hist-05`, `hist-13`, `logic-09`) |
+
+> **Empirical Finding:** Dense retrieval achieves `100%` Recall@5 across the curriculum, while equal-weight lexical `OR` RRF boosts exact historical names and figures (`hist-05`, `hist-13`, `logic-09`) at the expense of rank-1 precision on `9` conversational queries—identifying tuned `rrf_lexical_weight` or enabling the hosted cross-encoder reranker as the clear next retrieval improvement.
+
+### 3. Automated CI & Regression Gates
+
+Configured in [.github/workflows/ci.yml](.github/workflows/ci.yml):
+- **Backend & Hygiene (`pr-checks`):** Gitleaks secret scan, `.env` tracking guard, `ruff`, strict `mypy` (`43` files), **`77` offline `pytest` tests** (mocked HTTP/DB boundaries, zero live API calls), and `evaluate --mode offline --fail-on-regression` validating all **`65` stratified test cases** ([data/eval_dataset.json](data/eval_dataset.json): `direct_fact`, `multi_chunk`, `filtered`, `unanswerable`, `adversarial_injection`).
+- **Frontend (`frontend-checks`):** `npm ci`, ESLint (`react-hooks` strict React 19 checks), `tsc --noEmit`, and `next build` across all App Router pages and API route handlers.
+- **Live E2E Eval Gate (`eval-gate`):** `uv run python -m src.evaluate --mode live --fail-on-regression` using discrete `PASS/FAIL` judges (`FaithfulnessJudge`, `CorrectnessJudge`) and Cohen's Kappa ($\kappa$) alignment calibration (scheduled weekly / manual dispatch when CI secrets are configured).
 
 ---
 
@@ -72,92 +89,94 @@ Live evaluation against Neon Postgres and live LLM endpoints is configured via `
 ```text
 freshman-modules-rag/
 ├── api/
-│   ├── config.py            # Pydantic v2 Settings (Neon, Stage 4 retrieval, Stage 5-6 auth/gateway/CORS)
-│   ├── main.py              # FastAPI app (/health, /auth/*, /sessions/*, /retrieve, /query, /query/stream, /feedback)
-│   ├── rag_service.py       # PostgresRetriever, RAGService orchestration, ACLs, sessions & staged SSE
-│   └── schemas.py           # Request/response/auth/session/telemetry contracts
+│   ├── config.py                # Pydantic v2 Settings (Neon, retrieval, gateway, JWT/CORS bounds)
+│   ├── main.py                  # FastAPI app (/health, /auth/*, /sessions/*, /retrieve, /query, /query/stream, /feedback)
+│   ├── rag_service.py           # PostgresRetriever, RAGService orchestrator, SQL ACLs & staged SSE
+│   └── schemas.py               # Request/response/auth/session/telemetry contracts
 ├── frontend/
-│   ├── app/                 # Next.js App Router pages (/login, /register, /) & /api/* Route Handlers
-│   ├── components/          # ChatWorkspace, MessageBubble, CitationDrawer, AuthForm, BackendWarmupBanner
-│   ├── lib/                 # Backend URL/cookie helpers & strict TypeScript stream contracts
-│   └── vercel.json          # Security headers & Vercel Hobby deployment config
+│   ├── app/                     # Next.js 16 App Router UI (/, /login, /register) & server /api/* BFF proxies
+│   ├── components/              # ChatWorkspace (3-pane workbench), EvidenceInspector, MessageBubble, AuthForm, ThemeToggle
+│   ├── lib/                     # Curriculum metadata, citation index parser, backend cookie/stream helpers
+│   └── vercel.json              # Vercel Hobby security headers & framework config
 ├── src/
-│   ├── load.py              # Stage 1 PyMuPDF parser, quality flags & optional Vision remediation
-│   ├── chunk.py             # Stage 2 structure-aware tiktoken chunker (678 chunks)
-│   ├── embeddings.py        # Direct google-genai embedding client with L2 normalization & batching
-│   ├── pg_store.py          # Sync ACID PgChunkStore, async pgvector pool & Windows Selector loop compat
-│   ├── index.py             # Embed-before-delete Postgres indexing CLI
-│   ├── auth.py              # Stdlib HS256 JWT, salted scrypt hashing, role ACL hierarchy & UserAuthStore
-│   ├── session_store.py     # Ownership-enforced persistent chat sessions & daily user token budgets
-│   ├── retrieval_pre.py     # Query normalization, canonical module aliases & OR tsquery builder
-│   ├── hybrid_sql.py        # Shared single-CTE hybrid + RRF + ACL SQL builder & row mapper
-│   ├── reranker.py          # Lightweight hosted Jina/Cohere reranker + confidence skip gate
-│   ├── rag_context.py       # Bidirectional neighbor expansion, Jaccard pruning & span merging
-│   ├── prompts.py           # PromptRegistry with XML boundary, Sandwich Defense, history & canary support
-│   ├── guardrails.py        # PII scrubbing, injection screening, pre-refusal & CitationVerifier
-│   ├── llm_gateway.py       # Pure httpx Gemini/Groq/OpenRouter gateway, contextualizer & fallback
-│   ├── response_cache.py    # Versioned & role/session-scoped InMemoryTTLCache
-│   ├── observability.py     # JSON logging, TokenBucketRateLimiter, Langfuse & feedback store
-│   ├── eval_metrics.py      # Split retrieval/generation/safety metrics, ablation deltas, Kappa & gates
-│   ├── evaluate.py          # Stage 5 offline/live/ablation evaluator CLI
-│   ├── rag.py               # Lazy sync Postgres RAG module compatible with legacy Streamlit UI
-│   └── retrieve.py          # Stage 4 hybrid retrieval CLI inspector
+│   ├── load.py                  # Stage 1 PyMuPDF extractor, quality flags & Vision remediation
+│   ├── chunk.py                 # Stage 2 structure-aware tiktoken chunker (678 chunks)
+│   ├── embeddings.py            # Direct google-genai client (L2 norm, dual batching, retryDelay pacing)
+│   ├── pg_store.py              # Sync ACID PgChunkStore, async pool & Windows Selector loop compat
+│   ├── index.py                 # Embed-before-delete Postgres indexing CLI
+│   ├── auth.py                  # Stdlib HS256 JWT, salted scrypt hashing, role ACL hierarchy & UserAuthStore
+│   ├── session_store.py         # Ownership-enforced persistent chat sessions & daily user token budgets
+│   ├── retrieval_pre.py         # Query normalization, canonical module aliases & OR tsquery builder
+│   ├── hybrid_sql.py            # Shared single-CTE hybrid + RRF + ACL SQL builder & row mapper
+│   ├── reranker.py              # Lightweight hosted Jina/Cohere HTTP reranker + confidence skip gate
+│   ├── rag_context.py           # Bidirectional neighbor expansion, Jaccard pruning & span merging
+│   ├── prompts.py               # PromptRegistry with XML boundary, Sandwich Defense, history & canary
+│   ├── guardrails.py            # PII scrubber, injection screening, pre-refusal & CitationVerifier
+│   ├── llm_gateway.py           # Pure httpx Gemini/Groq/OpenRouter gateway, CircuitBreaker & contextualizer
+│   ├── response_cache.py        # Bounded LRU+TTL InMemoryTTLCache keyed by version, role & history
+│   ├── observability.py         # JSON structured logs, TokenBucketRateLimiter, Langfuse & feedback store
+│   ├── eval_metrics.py          # Split retrieval/generation metrics, category slices, ablation & Cohen's Kappa
+│   ├── evaluate.py              # Offline / live / ablation evaluation CLI
+│   ├── rag.py                   # Lazy sync Postgres helper (legacy compatibility)
+│   └── retrieve.py              # Stage 4 hybrid retrieval CLI inspector
 ├── migrations/
-│   ├── 001_stage3_pgvector.sql
-│   ├── 002_stage5_feedback.sql
-│   └── 003_stage6_auth_sessions_acls.sql
+│   ├── 001_stage3_pgvector.sql  # chunks (vector(1536) HNSW + GIN search_tsv), index_state
+│   ├── 002_stage5_feedback.sql  # query_feedback
+│   └── 003_stage6_auth_sessions_acls.sql  # users, chat_sessions, chat_messages, user_token_usage, chunks.allowed_roles
 ├── data/
-│   ├── processed/           # Cleaned Stage 1 JSON textbook snapshots
-│   └── eval_dataset.json    # 65 stratified golden test cases across 5 categories
+│   ├── processed/               # Cleaned Stage 1 JSON textbook snapshots
+│   └── eval_dataset.json        # 65 stratified golden test cases across 5 categories
 ├── docs/
-│   ├── architecture.md      # Full Architecture Decision Record (ADR)
-│   └── runbook.md           # Production operational runbook (Render, Neon, Gemini quotas, JWT rotation)
-├── tests/                   # Fully offline unit & FastAPI integration suite
-├── app.py                   # Retired/legacy Streamlit prototype (superseded by frontend/)
-├── Dockerfile               # Multi-stage non-root container (<= 512 MB RAM target)
-├── render.yaml              # Render Free Web Service deployment blueprint
-├── docker-compose.yml       # Local container parity (+ optional local pgvector profile)
-├── requirements.txt         # Locked runtime dependencies exported via uv
+│   ├── architecture.md          # Architecture Decision Record (ADR) & 100x scaling roadmap
+│   └── runbook.md               # Production operational runbook (Render, Neon, quotas, JWT rotation)
+├── tests/                       # 77 offline unit & FastAPI integration tests
+├── Dockerfile                   # Multi-stage non-root container (<= 512 MB RAM target)
+├── render.yaml                  # Render Free Web Service deployment blueprint
+├── docker-compose.yml           # Local API + optional local pgvector parity profile
 └── pyproject.toml
 ```
 
 ---
 
-## Quickstart Guide
+## Local Quickstart
 
-### 1. Install Dependencies
+### 1. Backend Setup (Python 3.12 + `uv`)
 ```powershell
 uv sync --dev
+Copy-Item .env.example .env
+# Populate GEMINI_API_KEY, DATABASE_URL (Neon -pooler), and JWT_SECRET_KEY in .env
 ```
 
-### 2. Configure Environment
-Copy `.env.example` to `.env` and set at least `GEMINI_API_KEY` and `DATABASE_URL` (Neon Postgres `-pooler` connection string with `sslmode=require`).
-
-### 3. Initialize Schema & Sync Textbooks to Neon Postgres
+### 2. Initialize Neon Schema & Index Textbooks
 ```powershell
 uv run python -m src.index --init-schema --verify-canary
 ```
 
-### 4. Run the FastAPI Backend & Next.js Frontend
+### 3. Run the FastAPI Backend & Next.js Frontend
 ```powershell
-# Terminal 1: FastAPI backend (port 8000; Windows uses SelectorEventLoop for psycopg3 async)
+# Terminal 1: FastAPI backend (port 8000; handles Windows SelectorEventLoop automatically)
 uv run python -m api.main
-# Or with Uvicorn directly on Windows:
-# uv run uvicorn api.main:app --host 127.0.0.1 --port 8000 --loop src.pg_store:create_selector_event_loop
 
-# Terminal 2: Next.js production tutor UI (port 3000)
+# Terminal 2: Next.js 16 Research Workbench (port 3000)
 cd frontend
+Copy-Item .env.local.example .env.local
 npm install
 npm run dev
 ```
 
-*(Note: `app.py` is retained only as a retired/legacy Streamlit prototype and is excluded from production Docker builds.)*
+*(Note: `app.py` is retained only as a retired legacy Streamlit prototype and is excluded from production Docker builds.)*
 
-### 5. Run Verification & Evaluation
+### 4. Verification Suite
 ```powershell
+# Backend lint, strict typing, tests & offline eval gate
 uv run ruff check api app.py src tests
 uv run mypy .
 uv run pytest -q
 uv run python -m src.evaluate --mode offline --fail-on-regression
-cd frontend; npm run lint; npx tsc --noEmit; npm run build
+
+# Frontend lint, TypeScript & production build
+cd frontend
+npm run lint
+npx tsc --noEmit
+npm run build
 ```
