@@ -1,5 +1,4 @@
 import argparse
-import asyncio
 from collections.abc import Sequence
 
 import httpx
@@ -8,7 +7,7 @@ from api.config import get_settings
 from api.rag_service import PostgresRetriever
 from api.schemas import RetrieveResponse
 from src.embeddings import GeminiEmbeddingClient
-from src.pg_store import create_async_pool
+from src.pg_store import create_async_pool, run_async_compat
 from src.reranker import build_reranker
 from src.retrieval_pre import validate_block_type_filter
 from src.schemas import BlockType
@@ -159,7 +158,7 @@ def main(argv: Sequence[str] | None = None) -> RetrieveResponse:
     args = parser.parse_args(list(argv) if argv is not None else None)
     validated_block = validate_block_type_filter(args.block_type)
 
-    response = asyncio.run(
+    response = run_async_compat(
         run_retrieve(
             query=str(args.query),
             module=args.module,

@@ -36,7 +36,7 @@ from src.eval_metrics import (
     slice_metrics_by_category,
 )
 from src.llm_gateway import LLMGateway
-from src.pg_store import create_async_pool
+from src.pg_store import create_async_pool, run_async_compat
 from src.prompts import format_context_xml
 from src.reranker import build_reranker
 
@@ -564,7 +564,7 @@ def run_evaluation(
             calibration_path=calibration_path,
         )
     else:
-        report = asyncio.run(
+        report = run_async_compat(
             run_live_evaluation(
                 dataset_path=dataset_path,
                 k=k,
@@ -639,7 +639,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.mode == "ablation":
-        ablation = asyncio.run(
+        ablation = run_async_compat(
             run_retrieval_ablation(
                 dataset_path=args.dataset,
                 k=int(args.k),

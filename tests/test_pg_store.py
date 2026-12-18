@@ -295,3 +295,26 @@ def test_ensure_schema_runs_all_ordered_migrations_by_default(
     custom_store.ensure_schema()
     assert len(fake_conn_custom.executed) == 1
     assert "CREATE TABLE IF NOT EXISTS custom_only" in fake_conn_custom.executed[0][0]
+
+
+def test_run_async_compat_uses_selector_loop_on_win32(monkeypatch: Any) -> None:
+    import asyncio
+
+    from src.pg_store import run_async_compat
+
+    captured: dict[str, Any] = {}
+
+    async def _sample() -> str:
+        return "ok"
+
+    monkeypatch.setattr("src.pg_store.sys.platform", "win32")
+    real_run = asyncio.run
+
+    def _spy_run(coro: Any, *, loop_factory: Any = None) -> Any:
+        captured["has_loop_factory"] = loop_factory is not None
+        return real_run(coro, loop_factory=loop_factory)
+
+    monkeypatch.setattr("src.pg_store.asyncio.run", _spy_run)
+    assert run_async_compat(_sample()) == "ok"
+    assert captured["has_loop_factory"] is True
+

@@ -1,4 +1,7 @@
-from collections.abc import Sequence
+import asyncio
+import selectors
+import sys
+from collections.abc import Coroutine, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
@@ -439,3 +442,14 @@ def create_async_pool(
         configure=_configure_async_pg_connection,
         kwargs={"prepare_threshold": None},
     )
+
+
+def run_async_compat[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Execute a coroutine with SelectorEventLoop on Windows for psycopg3 async mode."""
+    if sys.platform == "win32":
+        return asyncio.run(
+            coro,
+            loop_factory=lambda: asyncio.SelectorEventLoop(selectors.SelectSelector()),
+        )
+    return asyncio.run(coro)
+
